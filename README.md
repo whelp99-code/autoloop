@@ -31,13 +31,17 @@ bun run gap list              # 1안->2안 보완사항(IMPROVEMENTS.md)
 bun test                      # 전체 테스트 스위트 (tests/)
 ```
 
-## 아침 1회 연결 (도리텀 & Hide UI)
+## 연결 상태 & 브라우저 접속 (도리텀 & Hide UI)
 
 ```bash
-# 1. 도리텀 (app.doriterm.com) 페어링 (MCP는 이미 활성화됨)
+# 1. 도리텀 (app.doriterm.com) — 이미 E2EE 페어링 완료(디바이스 EE4160DD, Chrome on Linux)
+#    페어링된 프로필로 바로 열기:
+/home/jm/autoloop/scripts/open-doriterm-browser.sh
+#    (휴대폰 등 다른 기기 추가 페어링이 필요할 때만 실행)
 /home/jm/autoloop/scripts/pair-doriterm.sh
 
-# 2. Hide 웹 UI 접속 주소 확인 후, UI를 연 상태에서 Act 권한 요청
+# 2. Hide 웹 UI 접속 주소 확인 (`hided` 3324168 실행 중, Web UI Settings > External tools 확인 가능)
+#    참고: headless hide-trial(hided.service) 외부에서는 `hide access request`가 `hide_unavailable`을 반환함(GAP-008)
 /home/jm/autoloop/scripts/connect-hide.sh
 ```
 

@@ -113,15 +113,15 @@ export const SEEDED_OPTION1_GAPS: UpsertGapInput[] = [
     gapKey: "hide-access-request-requires-active-ui-client",
     category: "hide",
     severity: "high",
-    title: "`hide access request` fails (`hide_unavailable`) when `clients 0` even if `hided` is running",
+    title: "`hide access request` fails (`hide_unavailable`) against headless `hided` even with UI `clients 1`",
     symptom:
-      "`hide access request --name autoloop-bridge --no-wait --json` failed with `hide_unavailable` while `hided` PID was active on port 42561 with `clients 0`.",
+      "`hide access request --name autoloop-bridge --no-wait --json` returned `hide_unavailable` in registered checkouts (`second-brain-app`, `total_management`) against headless `hided.service` (port 42561) both at `clients 0` and with Web UI open (`clients 1`) on `Settings > External tools`.",
     rootCause:
-      "External access handshake expects an active attached UI client (`clients > 0`) rather than queueing offline requests in `hided` state.",
+      "Hide external access handshake requires host desktop IPC / pane context rather than accepting CLI access requests against headless `hided.service` (`hide-trial`), whereas read/query CLI calls (`status`, `device list`, `ps`, `session list`, `memory search`) succeed directly.",
     option1Workaround:
-      "`autoloop-bridge` operates autonomously on `hc` (`herdr-core`) 24/7 regardless of connected browser clients and re-runs `setup-hide --request` only when the operator opens Hide UI.",
+      "`autoloop-bridge` operates autonomously on `hc` (`herdr-core`) 24/7 with `HideAdapter` reading `hided` status/state snapshots (`hide memory` usable from registered checkouts where Memory is on) and enables Hide Act dispatch automatically if connected.",
     option2Requirement:
-      "Support headless/offline service registration in the core daemon without requiring an open browser tab.",
+      "Support headless/offline service registration in the core daemon without requiring an open desktop Electron host or browser click.",
     status: "open",
   },
   {
