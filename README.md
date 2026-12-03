@@ -9,7 +9,7 @@
   1. **Goal (`src/tracks/goal.ts`)**: `bun run ask "..."` 또는 `backlog/inbox/goal-*.md` 자연어 지시 → AI 플래너 자동 분해(DAG 의존성 포함) → 격리 `hc` AI 워커 실행 → 종합 보고서(`/home/jm/autoloop/state/reports/`) 생성
   2. **GitHub (`src/tracks/github.ts`)**: 9개 레포 PR/이슈/CI 실패 스캔 및 격리 `git worktree` 검증 (무단 push/merge 금지)
   3. **Backlog (`src/tracks/backlog.ts`)**: `backlog/inbox/`(`.md`/`.json`) + Slack 읽기 감시 + 봇 지연 큐 관찰
-  4. **Health + Ovis (`src/tracks/health.ts`, `src/adapters/herdr.ts`)**: 14개 타깃(`hided`, `hide-tailscale-proxy`, `doriface-host`, `herdr-core`, `herdr`, `dinobot`, `dori-slack-watch`, `omonyang-slack-listen`, `company-controller`, `ovis-dori`, `ovis-omonyang`, `ovis-dinobot-tui`, `ovis-gajaegun`) 60초 감시 + 안전 복구
+  4. **Health + Ovis (`src/tracks/health.ts`, `src/adapters/herdr.ts`)**: 15개 타깃(`hided`, `hide-tailscale-proxy`, `doriface-host`, `herdr-core`, `herdr`, `dinobot`, `dori-slack-watch`, `omonyang-slack-listen`, `company-controller`, `ovis-dori`, `ovis-omonyang`, `ovis-dinobot-tui`, `ovis-gajaegun`, `ovis-superdori` + `dinobot-ingress`) 60초 감시 + 안전 복구
 - **RAW 저장 → 지식화 (`src/knowledge.ts`)**:
   - 모든 실행 RAW 이벤트 → `state/raw/<itemId>/events.jsonl` & SQLite `raw_records`
   - 자동 증류 지식 카드 → `knowledge/index.md` & `knowledge/*.md` + SQLite FTS5 (`bun run knowledge search "..."`, Hide `Act` 연결 시 `hide memory add` 자동 미러링)

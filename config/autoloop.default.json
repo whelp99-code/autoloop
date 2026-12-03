@@ -164,8 +164,14 @@
       "readOnly": true,
       "postReplies": false,
       "tokenFile": "/home/jm/.local/share/dinobot-mac-migration-20261024/final-tokens/bot-token",
-      "channels": ["C0C5Z4SJ309"],
-      "tagPrefixes": ["[autoloop]", "[auto-task]", "#autoloop"],
+      "channels": [
+        "C0C5Z4SJ309"
+      ],
+      "tagPrefixes": [
+        "[autoloop]",
+        "[auto-task]",
+        "#autoloop"
+      ],
       "localQueues": {
         "dinobotIngressDb": "/home/jm/.local/share/slack-unattended/dinobot/ingress.sqlite",
         "doriOperationsDb": "/home/jm/.dori/slack/operations.sqlite",
@@ -301,6 +307,14 @@
         "owner": "legacy-bot",
         "autoRestart": false,
         "disableSentinel": "/home/jm/.omo/omonyang/recovery-gajaeway.disabled"
+      },
+      {
+        "id": "ovis-superdori",
+        "paneId": "w11:p1",
+        "kind": "ovis_pane",
+        "expectedCmd": "superagent",
+        "owner": "legacy-bot",
+        "autoRestart": false
       }
     ]
   }
