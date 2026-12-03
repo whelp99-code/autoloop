@@ -79,8 +79,38 @@ async function execClaudeWorker(
   cwd: string,
   timeoutMs = 240_000,
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+  const allowedTools = [
+    "Read",
+    "Grep",
+    "Glob",
+    "Edit",
+    "Write",
+    "Bash(bun *)",
+    "Bash(git *)",
+    "Bash(gh *)",
+    "Bash(hc *)",
+    "Bash(herdr *)",
+    "Bash(uv *)",
+    "Bash(npm *)",
+    "Bash(pytest *)",
+    "Bash(systemctl --user status *)",
+    "Bash(systemctl --user is-active *)",
+    "Bash(ls *)",
+    "Bash(cat *)",
+  ].join(",");
+
   const proc = Bun.spawn(
-    [plannerBin, "-p", "--output-format", "text", "--permission-mode", "acceptEdits", prompt],
+    [
+      plannerBin,
+      "-p",
+      "--output-format",
+      "text",
+      "--permission-mode",
+      "acceptEdits",
+      "--allowedTools",
+      allowedTools,
+      prompt,
+    ],
     {
       cwd,
       env: { ...process.env, HOME: "/home/jm", NO_COLOR: "1" },
