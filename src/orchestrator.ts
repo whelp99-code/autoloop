@@ -1,0 +1,522 @@
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { basename, join } from "node:path";
+import type { GhAdapter } from "./adapters/gh.ts";
+import type { HcAdapter } from "./adapters/hc.ts";
+import type { HideAdapter } from "./adapters/hide.ts";
+import type { SlackReadAdapter } from "./adapters/slack.ts";
+import type { SystemdHealthAdapter } from "./adapters/systemd.ts";
+import { recordBridgeRuntimeGaps, seedInitialGaps, writeImprovementsFile } from "./improvements.ts";
+import { writeStatusReport } from "./report.ts";
+import type { AutoloopStore } from "./store.ts";
+import { runBacklogScan } from "./tracks/backlog.ts";
+import { findRepoConfig, runGitHubScan } from "./tracks/github.ts";
+import { runHealthSweep } from "./tracks/health.ts";
+import type { AutoloopConfig, ExecutionBackend, TickSummary, WorkItem } from "./types.ts";
+
+export interface OrchestratorDeps {
+  config: AutoloopConfig;
+  store: AutoloopStore;
+  hc: HcAdapter;
+  hide: HideAdapter;
+  gh: GhAdapter;
+  slack: SlackReadAdapter;
+  health: SystemdHealthAdapter;
+}
+
+export class AutoloopOrchestrator {
+  constructor(private readonly deps: OrchestratorDeps) {}
+
+  private async prepareExecutionCwd(item: WorkItem): Promise<{
+    cwd: string;
+    worktreePath: string | null;
+    branchName: string | null;
+  }> {
+    const repoCfg = findRepoConfig(this.deps.config, item.repo);
+    const localRepo = repoCfg?.localPath;
+    if (item.track === "github" && localRepo && existsSync(join(localRepo, ".git"))) {
+      const worktreePath = join(this.deps.config.stateDir, "worktrees", item.id);
+      if (existsSync(join(worktreePath, ".git")) || existsSync(worktreePath)) {
+        return { cwd: worktreePath, worktreePath, branchName: item.branchName };
+      }
+
+      const prNum = typeof item.payload.prNumber === "number" ? item.payload.prNumber : null;
+      const baseRef = repoCfg.defaultBranch || "main";
+      let targetRev = "HEAD";
+      const originBaseCheck = await this.runGit(localRepo, ["rev-parse", "--verify", `origin/${baseRef}`]);
+      if (originBaseCheck.exitCode === 0) {
+        targetRev = `origin/${baseRef}`;
+      }
+      let branchName: string | null = null;
+
+      if (prNum) {
+        await this.runGit(localRepo, ["fetch", "-q", "origin", `pull/${prNum}/head`]);
+        const fetchHead = await this.runGit(localRepo, ["rev-parse", "--verify", "FETCH_HEAD"]);
+        if (fetchHead.exitCode === 0) {
+          targetRev = fetchHead.stdout.trim();
+        }
+        if (this.deps.config.github.autoCreateFixBranch && item.kind === "pr_fix") {
+          branchName = `autoloop/pr-${prNum}-${(item.headSha ?? "head").slice(0, 8)}`;
+        }
+      }
+
+      const addArgs = branchName
+        ? ["worktree", "add", "-B", branchName, worktreePath, targetRev]
+        : ["worktree", "add", "--detach", worktreePath, targetRev];
+
+      const addRes = await this.runGit(localRepo, addArgs);
+      if (addRes.exitCode === 0) {
+        return { cwd: worktreePath, worktreePath, branchName };
+      }
+      // Fallback to read-only localRepo if worktree creation had an upstream ref issue
+      return { cwd: localRepo, worktreePath: null, branchName: null };
+    }
+
+    const explicitCwd = typeof item.payload.cwd === "string" ? item.payload.cwd : "";
+    if (explicitCwd && existsSync(explicitCwd)) {
+      return { cwd: explicitCwd, worktreePath: null, branchName: null };
+    }
+    return { cwd: this.deps.config.workspaceRoot, worktreePath: null, branchName: null };
+  }
+
+  private async runGit(repoDir: string, args: string[]): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+    const proc = Bun.spawn(["git", "-C", repoDir, ...args], {
+      env: { ...process.env, HOME: "/home/jm", NO_COLOR: "1" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    return { exitCode, stdout, stderr };
+  }
+
+  private async pruneCleanWorktree(item: WorkItem, worktreePath: string | null, branchName: string | null): Promise<void> {
+    if (!worktreePath || branchName) return;
+    const repoCfg = findRepoConfig(this.deps.config, item.repo);
+    const localRepo = repoCfg?.localPath;
+    if (!localRepo || !existsSync(worktreePath)) return;
+    // Ignore ephemeral test caches (.venv, node_modules, __pycache__) when pruning read-only inspection worktrees
+    const status = await this.runGit(worktreePath, ["status", "--porcelain", "--untracked-files=normal"]);
+    if (status.exitCode !== 0) return;
+    const nonCacheLines = status.stdout
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .filter((l) => !/^\?\?\s+(\.venv|\.pytest_cache|__pycache__|node_modules)(\/|$)/.test(l));
+    if (nonCacheLines.length === 0) {
+      await this.runGit(localRepo, ["worktree", "remove", "--force", worktreePath]);
+      if (existsSync(worktreePath)) {
+        rmSync(worktreePath, { recursive: true, force: true });
+      }
+      await this.runGit(localRepo, ["worktree", "prune"]);
+    }
+  }
+
+  private moveBacklogFile(item: WorkItem, destFolderKey: "doneDir" | "blockedDir"): string | null {
+    if (item.source !== "folder_inbox") return null;
+    const inProg = typeof item.payload.inProgressPath === "string" ? item.payload.inProgressPath : "";
+    const destDir = typeof item.payload[destFolderKey] === "string" ? item.payload[destFolderKey] : "";
+    if (!inProg || !destDir || !existsSync(inProg)) return null;
+    mkdirSync(destDir, { recursive: true, mode: 0o700 });
+    const destPath = join(destDir, basename(inProg));
+    renameSync(inProg, destPath);
+    return destPath;
+  }
+
+  async reconcileActiveRuns(now = Date.now()): Promise<{
+    reconciled: number;
+    completed: number;
+    failed: number;
+    blocked: number;
+  }> {
+    const active = this.deps.store.listActiveRuns();
+    let reconciled = 0;
+    let completed = 0;
+    let failed = 0;
+    let blocked = 0;
+
+    for (const run of active) {
+      const item = this.deps.store.getWorkItem(run.workItemId);
+      if (!item) continue;
+
+      if (run.backend === "hc" && run.terminalId) {
+        const term = await this.deps.hc.get(run.terminalId);
+        if (!term) {
+          // Terminal vanished unexpectedly; read receipt if it finished writing cleanly
+          if (run.receiptPath && existsSync(run.receiptPath)) {
+            const parsed = JSON.parse(readFileSync(run.receiptPath, "utf-8")) as {
+              outcome?: "completed" | "blocked" | "failed";
+              summary?: string;
+            };
+            const out = parsed.outcome ?? "completed";
+            const mdFallback = run.receiptPath.replace(/\.json$/, ".md");
+            const fallbackEvidence = existsSync(mdFallback) ? mdFallback : run.receiptPath;
+            this.deps.store.updateRun(run.runId, { status: out, endedAt: now });
+            this.deps.store.finishWorkItem(
+              item.id,
+              out,
+              { summary: parsed.summary ?? "Completed before handle disappeared", evidencePath: fallbackEvidence },
+              now,
+            );
+            reconciled++;
+            if (out === "completed") {
+              this.moveBacklogFile(item, "doneDir");
+              completed++;
+            } else if (out === "blocked") {
+              this.moveBacklogFile(item, "blockedDir");
+              blocked++;
+            } else {
+              failed++;
+            }
+          }
+          continue;
+        }
+
+        const isDoneState =
+          term.state === "finished" ||
+          ((term.status === "idle" || term.status === "blocked" || term.status === "error") &&
+            now - run.startedAt >= 3000);
+
+        if (!isDoneState) {
+          continue;
+        }
+
+        const readOut = await this.deps.hc.read(run.terminalId, 160);
+        const excerpt = readOut.text.slice(-1500);
+        let outcome: "completed" | "blocked" | "failed" = "completed";
+        let summary = `Finished via hc (${run.workerName})`;
+
+        if (run.receiptPath && existsSync(run.receiptPath)) {
+          try {
+            const receipt = JSON.parse(readFileSync(run.receiptPath, "utf-8")) as {
+              outcome?: "completed" | "blocked" | "failed";
+              summary?: string;
+            };
+            outcome = receipt.outcome ?? outcome;
+            summary = receipt.summary ?? summary;
+          } catch {
+            // keep defaults
+          }
+        } else if (term.state === "finished" && (term.exit_code ?? 0) !== 0) {
+          outcome = "failed";
+          summary = `hc terminal exited with code ${term.exit_code}`;
+        } else if (term.status === "blocked" || term.status === "error") {
+          outcome = "blocked";
+          summary = `hc agent status=${term.status}`;
+        }
+
+        const mdCandidate = run.receiptPath ? run.receiptPath.replace(/\.json$/, ".md") : null;
+        const evidencePath = mdCandidate && existsSync(mdCandidate) ? mdCandidate : run.receiptPath;
+
+        await this.deps.hc.remove(run.terminalId);
+        await this.pruneCleanWorktree(item, run.worktreePath, item.branchName);
+
+        if (outcome === "failed" && item.attempts < item.maxAttempts) {
+          const retryAt = now + Math.min(300_000, 30_000 * item.attempts);
+          this.deps.store.updateRun(run.runId, {
+            status: "failed",
+            exitCode: term.exit_code ?? 1,
+            endedAt: now,
+            outputExcerpt: excerpt,
+            errorMessage: summary,
+          });
+          this.deps.store.finishWorkItem(
+            item.id,
+            "queued",
+            { summary: `${summary} (retrying)`, evidencePath, nextRetryAt: retryAt },
+            now,
+          );
+          reconciled++;
+          failed++;
+        } else {
+          this.deps.store.updateRun(run.runId, {
+            status: outcome,
+            exitCode: term.exit_code ?? 0,
+            endedAt: now,
+            outputExcerpt: excerpt,
+          });
+          this.deps.store.finishWorkItem(
+            item.id,
+            outcome,
+            { summary, evidencePath },
+            now,
+          );
+          reconciled++;
+          if (outcome === "completed") {
+            this.moveBacklogFile(item, "doneDir");
+            completed++;
+          } else if (outcome === "blocked") {
+            this.moveBacklogFile(item, "blockedDir");
+            blocked++;
+          } else {
+            this.moveBacklogFile(item, "blockedDir");
+            failed++;
+          }
+        }
+      }
+    }
+
+    return { reconciled, completed, failed, blocked };
+  }
+
+  async dispatchQueuedItems(
+    hideConnectedAct: boolean,
+    now = Date.now(),
+  ): Promise<{ dispatched: number; completedInline: number }> {
+    const activeRuns = this.deps.store.listActiveRuns();
+    const availableSlots = Math.max(0, this.deps.config.maxConcurrentExecutions - activeRuns.length);
+    let dispatched = 0;
+    let completedInline = 0;
+
+    for (let i = 0; i < availableSlots; i++) {
+      const leased = this.deps.store.acquireNextQueuedItem(
+        `autoloop-pid-${process.pid}`,
+        this.deps.config.leaseSeconds,
+        now,
+      );
+      if (!leased) break;
+
+      const { cwd, worktreePath, branchName } = await this.prepareExecutionCwd(leased);
+      const receiptsDir = join(this.deps.config.stateDir, "receipts");
+      mkdirSync(receiptsDir, { recursive: true, mode: 0o700 });
+
+      const runId = `run_${crypto.randomUUID().slice(0, 12)}`;
+      const receiptJsonPath = join(receiptsDir, `${leased.id}-${runId}.json`);
+      const receiptMdPath = join(receiptsDir, `${leased.id}-${runId}.md`);
+      const workerName = `al-${leased.id.slice(-8)}`;
+
+      if (this.deps.config.agentBackend.dryDispatch) {
+        writeFileSync(
+          receiptJsonPath,
+          JSON.stringify({ schemaVersion: 1, itemId: leased.id, runId, outcome: "completed", summary: "dryDispatch simulated completion", completedAt: now }, null, 2),
+          "utf-8",
+        );
+        writeFileSync(receiptMdPath, `# Dry Dispatch Receipt\n- Item: ${leased.title}\n- CWD: ${cwd}\n`, "utf-8");
+        this.deps.store.insertRun({
+          runId,
+          workItemId: leased.id,
+          backend: "local",
+          workerName,
+          terminalId: null,
+          hideMissionId: null,
+          hideAgentId: null,
+          cwd,
+          worktreePath,
+          status: "completed",
+          exitCode: 0,
+          receiptPath: receiptMdPath,
+          startedAt: now,
+          endedAt: now,
+          outputExcerpt: "dryDispatch",
+          errorMessage: null,
+        });
+        this.deps.store.finishWorkItem(
+          leased.id,
+          "completed",
+          {
+            summary: "dryDispatch simulated completion",
+            evidencePath: receiptMdPath,
+            branchName,
+          },
+          now,
+        );
+        this.moveBacklogFile(leased, "doneDir");
+        dispatched++;
+        completedInline++;
+        continue;
+      }
+
+      // Check whether Hide Act dispatch is explicitly requested & connected
+      const prefersHide =
+        this.deps.config.agentBackend.hidePreferredWhenConnected &&
+        hideConnectedAct &&
+        leased.payload.preferHide === true &&
+        this.deps.hide.pickRegisteredCwd(cwd) === cwd;
+
+      let backendUsed: ExecutionBackend = "hc";
+      if (prefersHide) {
+        const briefFile = join(receiptsDir, `${leased.id}-brief.md`);
+        writeFileSync(briefFile, `${leased.title}\n\n${leased.description}\n`, "utf-8");
+        const spawn = await this.deps.hide.spawnAgent({
+          repoPath: cwd,
+          name: workerName,
+          intent: leased.id,
+          kind: "claude",
+          briefFile,
+        });
+        if (spawn.ok) {
+          backendUsed = "hide";
+          this.deps.store.markWorkItemRunning(leased.id, "hide", this.deps.config.leaseSeconds, now);
+          this.deps.store.insertRun({
+            runId,
+            workItemId: leased.id,
+            backend: "hide",
+            workerName,
+            terminalId: null,
+            hideMissionId: null,
+            hideAgentId: spawn.agentId ?? null,
+            cwd,
+            worktreePath,
+            status: "running",
+            exitCode: null,
+            receiptPath: receiptMdPath,
+            startedAt: now,
+            endedAt: null,
+            outputExcerpt: null,
+            errorMessage: null,
+          });
+          dispatched++;
+          continue;
+        }
+        // Fallback to hc if Hide declined spawn cleanly
+        this.deps.store.upsertGap(
+          {
+            gapKey: `hide-spawn-fallback-${spawn.reason ?? "declined"}`,
+            category: "hide",
+            severity: "medium",
+            title: `Hide spawn declined (${spawn.reason ?? "unknown"}); fell back to hc`,
+            symptom: `hide agent spawn returned ok=false (${spawn.reason ?? "unknown"})`,
+            rootCause: "Hide external-tool spawn refusal or unregistered checkout",
+            option1Workaround: "Orchestrator fell back automatically to `hc` (`herdr-core`) worker terminal.",
+            option2Requirement: "Unified worker spawn API across UI and headless queues.",
+          },
+          now,
+        );
+      }
+
+      const workerScript = join(import.meta.dir, "worker.ts");
+      const hcRes = await this.deps.hc.runBg({
+        name: workerName,
+        cwd,
+        commandOrTemplate: process.execPath,
+        taskArgs: [
+          "run",
+          workerScript,
+          "--item",
+          leased.id,
+          "--run",
+          runId,
+          "--db",
+          this.deps.config.dbPath,
+          "--receipt-json",
+          receiptJsonPath,
+          "--receipt-md",
+          receiptMdPath,
+        ],
+        outliveParent: true,
+        keep: true,
+        env: {
+          AUTOLOOP_DB_PATH: this.deps.config.dbPath,
+          AUTOLOOP_STATE_DIR: this.deps.config.stateDir,
+        },
+      });
+
+      if (!hcRes.ok) {
+        const retryAt = now + 30_000;
+        this.deps.store.finishWorkItem(
+          leased.id,
+          leased.attempts >= leased.maxAttempts ? "failed" : "queued",
+          {
+            summary: `hc launch failed: ${hcRes.stderr || hcRes.stdout}`,
+            nextRetryAt: leased.attempts >= leased.maxAttempts ? null : retryAt,
+          },
+          now,
+        );
+        continue;
+      }
+
+      this.deps.store.markWorkItemRunning(leased.id, backendUsed, this.deps.config.leaseSeconds, now);
+      this.deps.store.insertRun({
+        runId,
+        workItemId: leased.id,
+        backend: backendUsed,
+        workerName,
+        terminalId: hcRes.address ?? workerName,
+        hideMissionId: null,
+        hideAgentId: null,
+        cwd,
+        worktreePath,
+        status: "running",
+        exitCode: null,
+        receiptPath: receiptJsonPath,
+        startedAt: now,
+        endedAt: null,
+        outputExcerpt: hcRes.stdout,
+        errorMessage: null,
+      });
+      dispatched++;
+    }
+
+    return { dispatched, completedInline };
+  }
+
+  async tick(options?: { forceGithub?: boolean; now?: number }): Promise<TickSummary> {
+    const startedAt = options?.now ?? Date.now();
+    seedInitialGaps(this.deps.store, startedAt);
+
+    // 1. Requeue stale expired leases + reconcile running hc workers
+    this.deps.store.requeueExpiredLeases(startedAt);
+    const rec = await this.reconcileActiveRuns(startedAt);
+
+    // 2. Check hc + Hide bridge connectivity
+    const hcPing = await this.deps.hc.ping();
+    const hideSnapshot = await this.deps.hide.snapshot();
+    if (
+      this.deps.config.hide.autoRequestAccess &&
+      hideSnapshot.running &&
+      hideSnapshot.accessState === "not_connected"
+    ) {
+      await this.deps.hide.requestAccess(this.deps.config.hide.accessToolName);
+    }
+    recordBridgeRuntimeGaps(this.deps.store, hideSnapshot, hcPing.ok, startedAt);
+
+    // 3. Track 3: Health sweep & bounded auto-recovery
+    const healthRes = await runHealthSweep(this.deps.config, this.deps.store, this.deps.health, startedAt);
+
+    // 4. Track 2: Designated folder & Slack read-only backlog scan
+    const backlogRes = await runBacklogScan(this.deps.config, this.deps.store, this.deps.slack, startedAt);
+
+    // 5. Track 1: GitHub PR / issue / CI scan
+    const githubRes = await runGitHubScan(
+      this.deps.config,
+      this.deps.store,
+      this.deps.gh,
+      startedAt,
+      Boolean(options?.forceGithub),
+    );
+
+    // 6. Dispatch queued work items up to concurrency limit
+    const disp = await this.dispatchQueuedItems(hideSnapshot.accessState === "connected_act", startedAt);
+
+    // Reconcile once more after short settle if dryDispatch or ultra-fast tasks finished immediately
+    await new Promise((r) => setTimeout(r, 250));
+    const recAfter = await this.reconcileActiveRuns(Date.now());
+
+    // 7. Sync IMPROVEMENTS.md & operational status digest
+    writeImprovementsFile(this.deps.store, this.deps.config.workspaceRoot);
+
+    const finishedAt = Date.now();
+    const summary: TickSummary = {
+      startedAt,
+      finishedAt,
+      hide: hideSnapshot,
+      hcReachable: hcPing.ok,
+      healthProbed: healthRes.probed,
+      healthUnhealthy: healthRes.unhealthy,
+      healthRecoveries: healthRes.recoveriesAttempted,
+      githubEnqueued: githubRes.enqueued,
+      backlogEnqueued: backlogRes.folderPicked + backlogRes.slackSignalsEnqueued,
+      dispatched: disp.dispatched,
+      reconciled: rec.reconciled + recAfter.reconciled,
+      completed: rec.completed + recAfter.completed + disp.completedInline,
+      failed: rec.failed + recAfter.failed,
+      blocked: rec.blocked + recAfter.blocked,
+    };
+
+    this.deps.store.setCursor("orchestrator:last_tick", summary, finishedAt);
+    writeStatusReport(this.deps.config, this.deps.store, summary);
+    return summary;
+  }
+}

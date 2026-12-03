@@ -1,0 +1,243 @@
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import type { AutoloopStore, UpsertGapInput } from "./store.ts";
+import type { HideBridgeSnapshot } from "./types.ts";
+
+export const SEEDED_OPTION1_GAPS: UpsertGapInput[] = [
+  {
+    gapKey: "hide-external-access-ui-gate",
+    category: "hide",
+    severity: "high",
+    title: "Hide headless external access requires manual UI approval (`Settings > External tools`)",
+    symptom:
+      "`hide access list` / `hide agent spawn` / `hide mission` from an external daemon return `access_not_connected` or `access_pending` until a human clicks Approve inside the Hide Web UI.",
+    rootCause:
+      "Hide models external automation tools as interactive third-party clients requiring browser Settings approval instead of pre-authorized local systemd service tokens.",
+    option1Workaround:
+      "Bridge runs autonomous 24h workers natively through `hc` (`herdr-core`) without waiting on Hide UI, while using sanctioned `hide access request` + read-only `hide status`/`hide ps` and upgrading automatically to Hide dispatch once approved.",
+    option2Requirement:
+      "Replace browser-only approval for local daemons with file/systemd capability credentials (`act`/`view` scopes) provisioned cleanly on host setup.",
+    status: "mitigated",
+  },
+  {
+    gapKey: "hide-cwd-checkout-registration",
+    category: "hide",
+    severity: "high",
+    title: "Hide CLI rejects non-registered orchestration folders (`checkout_not_registered`)",
+    symptom:
+      "Running `hide access status` or `hide mission list` inside `/home/jm/autoloop` or `/home/jm/.gajaegun/gajaeway/workspace` fails with `checkout_not_registered`.",
+    rootCause:
+      "Hide couples every CLI invocation to `process.cwd()` matching `workspace_registrations` in `core-state.json`.",
+    option1Workaround:
+      "`HideAdapter.pickRegisteredCwd()` anchors Hide CLI invocations to known registered checkouts from `core-state.json` (`second-brain-app`, `jm-omo`, etc.).",
+    option2Requirement:
+      "Support explicit `--workspace` / `--project` flags and an orchestrator workspace scope decoupled from `cwd`.",
+    status: "mitigated",
+  },
+  {
+    gapKey: "hide-trial-home-and-global-hooks-split",
+    category: "hooks",
+    severity: "high",
+    title: "Split Hide state (`~/.hide` vs `hide-trial/home/.hide`) and global `~/.claude`/`~/.codex` hook injection",
+    symptom:
+      "Default `hide` binary reads `~/.hide` (device-node only) unless `HOME=/home/jm/hide-trial/home` & `HIDE_STATE_DIR` are set, while `~/.claude/settings.json` & `~/.codex/hooks.json` hardcode `/home/jm/.hide/state` hooks for every CLI spawn.",
+    rootCause:
+      "Host helper scripts mutate global user agent configs (`~/.claude/settings.json`, `~/.codex/hooks.json`) directly and `hide-trial` isolated itself via custom `HOME`.",
+    option1Workaround:
+      "`HideAdapter` isolates `HOME`/`HIDE_STATE_DIR` strictly to Hide commands, while `hc` templates run headless/autonomous workers without colliding with Hide pane hooks.",
+    option2Requirement:
+      "Canonical XDG state location + per-worker hook/env sandboxing injected per spawned child session rather than mutating global user configs.",
+    status: "mitigated",
+  },
+  {
+    gapKey: "dual-pty-runtime-fragmentation",
+    category: "bridge",
+    severity: "medium",
+    title: "Three separate PTY supervisors (`herdr`, `herdr-core`/`hc`, `hide-holder`) coexist",
+    symptom:
+      "Legacy bots (`dori`, `omonyang`, `dinobot-tui`) live in `herdr`, UI panes run in `hide-holder`, and autonomous headless tasks run in `herdr-core` (`hc`), requiring per-layer health monitoring.",
+    rootCause:
+      "Trial coexistence between Herdr 0.9.5, Doriterm (`hc` 0.1.22), and Hide 1.2.10.",
+    option1Workaround:
+      "Track 3 probes all systemd/socket/HTTP endpoints uniformly while respecting `recovery.disabled` sentinels so `autoloop` and `omonyang-recovery` never fight over restarts.",
+    option2Requirement:
+      "Single unified PTY core (`herdr-core` / Doriterm engine) hosting interactive UI tabs, legacy Slack bots, and headless autonomous workers together.",
+    status: "open",
+  },
+  {
+    gapKey: "fragmented-work-ledgers-across-bots",
+    category: "workflow",
+    severity: "high",
+    title: "Work queues fragmented across 5+ stores without unified scheduling or dedupe",
+    symptom:
+      "`dinobot/ingress.sqlite`, `dori/operations.sqlite`, `omo/inbox.sqlite`, `hide/missions`, `local-ci` logs, and `second-brain` backlogs have no shared task ID, lease, or trigger loop.",
+    rootCause:
+      "Each bot grew its own SQLite/file ledger while Hide `missions` acted as a UI map rather than a 24h event scheduler.",
+    option1Workaround:
+      "`autoloop` owns a canonical SQLite ledger (`state/autoloop.sqlite`) ingesting GitHub, folder/Slack backlog signals, and health incidents with idempotent dedupe keys and leases.",
+    option2Requirement:
+      "Built-in durable work queue & webhook/cron scheduler as a first-class core subsystem of the unified Option-2 app.",
+    status: "mitigated",
+  },
+  {
+    gapKey: "hide-idle-exit-and-systemd-supervision",
+    category: "hide",
+    severity: "medium",
+    title: "Hide daemon defaults to 600s idle exit and `Restart=on-failure`",
+    symptom:
+      "Clean idle exit (`code 0`) stopped `hided.service` permanently under `Restart=on-failure` until changed to `Restart=always`.",
+    rootCause:
+      "Hide upstream assumes desktop client lifetime rather than a 24h headless server daemon.",
+    option1Workaround:
+      "`hided.service` patched to `Restart=always` with `HIDE_KEEP_ALIVE=1`, continuously verified by Track 3 HTTP/systemd probes.",
+    option2Requirement:
+      "Explicit `--daemon` / 24h server mode that never self-terminates on UI client disconnect and exposes `/healthz`.",
+    status: "verified",
+  },
+  {
+    gapKey: "hide-contract-cli-non-json-inconsistency",
+    category: "hide",
+    severity: "low",
+    title: "Inconsistent `--json` flag support across Hide subcommands",
+    symptom:
+      "`hide mission show --json` and `hide ps --all --json` work, whereas `hide mission list --json` and `hide workspace info --json` error with `unknown flag` or `invalid_arguments`.",
+    rootCause:
+      "Mixed CLI arg parser definitions across Hide command families.",
+    option1Workaround:
+      "`HideAdapter` uses curated safe subcommands (`status --json`, `access status --json`, `ps --all --json`) plus direct read-only inspection of `missions/index.json` and `core-state.json`.",
+    option2Requirement:
+      "Consistent OpenRPC / JSON-RPC daemon protocol (like `hc schema` OpenRPC 1.3.2) for every control-plane operation.",
+    status: "mitigated",
+  },
+  {
+    gapKey: "hide-access-request-requires-active-ui-client",
+    category: "hide",
+    severity: "high",
+    title: "`hide access request` fails (`hide_unavailable`) when `clients 0` even if `hided` is running",
+    symptom:
+      "`hide access request --name autoloop-bridge --no-wait --json` failed with `hide_unavailable` while `hided` PID was active on port 42561 with `clients 0`.",
+    rootCause:
+      "External access handshake expects an active attached UI client (`clients > 0`) rather than queueing offline requests in `hided` state.",
+    option1Workaround:
+      "`autoloop-bridge` operates autonomously on `hc` (`herdr-core`) 24/7 regardless of connected browser clients and re-runs `setup-hide --request` only when the operator opens Hide UI.",
+    option2Requirement:
+      "Support headless/offline service registration in the core daemon without requiring an open browser tab.",
+    status: "open",
+  },
+];
+
+export function seedInitialGaps(store: AutoloopStore, now = Date.now()): void {
+  for (const gap of SEEDED_OPTION1_GAPS) {
+    const existing = store.getGapByKey(gap.gapKey);
+    if (!existing) {
+      store.upsertGap(gap, now);
+    }
+  }
+}
+
+export function recordBridgeRuntimeGaps(
+  store: AutoloopStore,
+  hideSnapshot: HideBridgeSnapshot,
+  hcReachable: boolean,
+  now = Date.now(),
+): void {
+  if (!hideSnapshot.running) {
+    store.upsertGap(
+      {
+        gapKey: "runtime-hided-down",
+        category: "hide",
+        severity: "high",
+        title: "hided daemon unreachable during autoloop tick",
+        symptom: `hided stopped or unreachable (${hideSnapshot.accessReason ?? "no response"})`,
+        rootCause: "Hide daemon exited or failed health check",
+        option1Workaround: "Track 3 attempts bounded systemd recovery; autoloop continues running workers via `hc`.",
+        option2Requirement: "Unified supervisor keeps UI and worker plane in a single supervised core daemon.",
+        status: "open",
+        evidence: { pid: hideSnapshot.pid, port: hideSnapshot.port },
+      },
+      now,
+    );
+  }
+
+  if (hideSnapshot.accessState === "not_connected" || hideSnapshot.accessState === "pending" || hideSnapshot.accessState === "connected_view") {
+    store.upsertGap(
+      {
+        gapKey: "hide-external-access-ui-gate",
+        category: "hide",
+        severity: "high",
+        title: "Hide headless external access requires manual UI approval (`Settings > External tools`)",
+        symptom: `Current Hide external access state: ${hideSnapshot.accessState} (${hideSnapshot.accessReason ?? "awaiting Settings > External tools Act approval"})`,
+        rootCause: "Hide requires interactive operator approval in Settings > External tools before allowing `act` commands from outside panes.",
+        option1Workaround: "Workers execute autonomously via `hc` (`herdr-core`); Hide dispatch automatically enables once `accessState === connected_act`.",
+        option2Requirement: "Headless CLI/systemd capability token provisioning with zero browser click prerequisite.",
+        status: "mitigated",
+        evidence: {
+          accessState: hideSnapshot.accessState,
+          accessReason: hideSnapshot.accessReason,
+          registeredCheckouts: hideSnapshot.registeredCheckoutCount,
+        },
+      },
+      now,
+    );
+  }
+
+  if (!hcReachable) {
+    store.upsertGap(
+      {
+        gapKey: "runtime-hc-core-unreachable",
+        category: "hc",
+        severity: "high",
+        title: "herdr-core (`hc`) socket unreachable during tick",
+        symptom: "UNIX socket hello check against `herdr-core` failed",
+        rootCause: "`doriface-host` / `herdr-core` exited or socket path missing",
+        option1Workaround: "Track 3 restarts `doriface-host.service` within bounded budget and requeues pending leases.",
+        option2Requirement: "Consolidated single core binary directly managed by systemd with readiness notification (`sd_notify`).",
+        status: "open",
+      },
+      now,
+    );
+  }
+}
+
+export function renderImprovementsMarkdown(store: AutoloopStore): string {
+  const gaps = store.listGaps();
+  const lines: string[] = [
+    "# Option 1 → Option 2 보완사항 & 갭 추적 리스트 (`IMPROVEMENTS.md`)",
+    "",
+    "이 문서는 **1번 방식(Hide + Doriterm/`hc` 병렬 브릿지)**을 24시간 실제로 운영하면서 발견·누적되는 불편점, 구조적 한계, 우회 방식, 그리고 **2번 방식(두 앱 통합 신규 앱)** 개발 시 반드시 해결해야 할 요구사항을 자동 동기화합니다.",
+    "",
+    `- 마지막 동기화(KST): \`${new Date().toLocaleString("sv-SE", { timeZone: "Asia/Seoul" })} KST\``,
+    `- 총 등록 항목: **${gaps.length}건** (SQLite \`improvement_gaps\` 테이블과 자동 동기화)`,
+    "",
+    "| ID | 상태 | 심각도 | 분류 | 제목 | 발생 횟수 |",
+    "| --- | --- | --- | --- | --- | ---: |",
+  ];
+
+  for (const g of gaps) {
+    lines.push(
+      `| \`${g.id}\` | \`${g.status}\` | \`${g.severity}\` | \`${g.category}\` | ${g.title} | ${g.occurrences} |`,
+    );
+  }
+
+  lines.push("", "---", "");
+
+  for (const g of gaps) {
+    lines.push(`## ${g.id}: ${g.title}`);
+    lines.push(
+      `- **Key**: \`${g.gapKey}\` · **Category**: \`${g.category}\` · **Severity**: \`${g.severity}\` · **Status**: \`${g.status}\` · **Occurrences**: ${g.occurrences}`,
+    );
+    lines.push(`- **Observed Symptom**: ${g.symptom}`);
+    lines.push(`- **Root Cause**: ${g.rootCause}`);
+    lines.push(`- **Option 1 Workaround (현재 적용)**: ${g.option1Workaround}`);
+    lines.push(`- **Option 2 Requirement (신규 통합 앱 필수 반영)**: ${g.option2Requirement}`);
+    lines.push("");
+  }
+
+  return lines.join("\n");
+}
+
+export function writeImprovementsFile(store: AutoloopStore, workspaceRoot: string): string {
+  const path = join(workspaceRoot, "IMPROVEMENTS.md");
+  writeFileSync(path, renderImprovementsMarkdown(store), "utf-8");
+  return path;
+}

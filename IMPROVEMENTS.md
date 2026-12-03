@@ -1,0 +1,75 @@
+# Option 1 → Option 2 보완사항 & 갭 추적 리스트 (`IMPROVEMENTS.md`)
+
+이 문서는 **1번 방식(Hide + Doriterm/`hc` 병렬 브릿지)**을 24시간 실제로 운영하면서 발견·누적되는 불편점, 구조적 한계, 우회 방식, 그리고 **2번 방식(두 앱 통합 신규 앱)** 개발 시 반드시 해결해야 할 요구사항을 자동 동기화합니다.
+
+- 마지막 동기화(KST): `2026-12-03 21:28:40 KST`
+- 총 등록 항목: **8건** (SQLite `improvement_gaps` 테이블과 자동 동기화)
+
+| ID | 상태 | 심각도 | 분류 | 제목 | 발생 횟수 |
+| --- | --- | --- | --- | --- | ---: |
+| `GAP-001` | `mitigated` | `high` | `hide` | Hide headless external access requires manual UI approval (`Settings > External tools`) | 4 |
+| `GAP-002` | `mitigated` | `high` | `hide` | Hide CLI rejects non-registered orchestration folders (`checkout_not_registered`) | 1 |
+| `GAP-003` | `mitigated` | `high` | `hooks` | Split Hide state (`~/.hide` vs `hide-trial/home/.hide`) and global `~/.claude`/`~/.codex` hook injection | 1 |
+| `GAP-004` | `open` | `medium` | `bridge` | Three separate PTY supervisors (`herdr`, `herdr-core`/`hc`, `hide-holder`) coexist | 1 |
+| `GAP-005` | `mitigated` | `high` | `workflow` | Work queues fragmented across 5+ stores without unified scheduling or dedupe | 1 |
+| `GAP-006` | `verified` | `medium` | `hide` | Hide daemon defaults to 600s idle exit and `Restart=on-failure` | 1 |
+| `GAP-007` | `mitigated` | `low` | `hide` | Inconsistent `--json` flag support across Hide subcommands | 1 |
+| `GAP-008` | `open` | `high` | `hide` | `hide access request` fails (`hide_unavailable`) when `clients 0` even if `hided` is running | 1 |
+
+---
+
+## GAP-001: Hide headless external access requires manual UI approval (`Settings > External tools`)
+- **Key**: `hide-external-access-ui-gate` · **Category**: `hide` · **Severity**: `high` · **Status**: `mitigated` · **Occurrences**: 4
+- **Observed Symptom**: Current Hide external access state: not_connected (Run hide access request --name <name> first)
+- **Root Cause**: Hide requires interactive operator approval in Settings > External tools before allowing `act` commands from outside panes.
+- **Option 1 Workaround (현재 적용)**: Workers execute autonomously via `hc` (`herdr-core`); Hide dispatch automatically enables once `accessState === connected_act`.
+- **Option 2 Requirement (신규 통합 앱 필수 반영)**: Headless CLI/systemd capability token provisioning with zero browser click prerequisite.
+
+## GAP-002: Hide CLI rejects non-registered orchestration folders (`checkout_not_registered`)
+- **Key**: `hide-cwd-checkout-registration` · **Category**: `hide` · **Severity**: `high` · **Status**: `mitigated` · **Occurrences**: 1
+- **Observed Symptom**: Running `hide access status` or `hide mission list` inside `/home/jm/autoloop` or `/home/jm/.gajaegun/gajaeway/workspace` fails with `checkout_not_registered`.
+- **Root Cause**: Hide couples every CLI invocation to `process.cwd()` matching `workspace_registrations` in `core-state.json`.
+- **Option 1 Workaround (현재 적용)**: `HideAdapter.pickRegisteredCwd()` anchors Hide CLI invocations to known registered checkouts from `core-state.json` (`second-brain-app`, `jm-omo`, etc.).
+- **Option 2 Requirement (신규 통합 앱 필수 반영)**: Support explicit `--workspace` / `--project` flags and an orchestrator workspace scope decoupled from `cwd`.
+
+## GAP-003: Split Hide state (`~/.hide` vs `hide-trial/home/.hide`) and global `~/.claude`/`~/.codex` hook injection
+- **Key**: `hide-trial-home-and-global-hooks-split` · **Category**: `hooks` · **Severity**: `high` · **Status**: `mitigated` · **Occurrences**: 1
+- **Observed Symptom**: Default `hide` binary reads `~/.hide` (device-node only) unless `HOME=/home/jm/hide-trial/home` & `HIDE_STATE_DIR` are set, while `~/.claude/settings.json` & `~/.codex/hooks.json` hardcode `/home/jm/.hide/state` hooks for every CLI spawn.
+- **Root Cause**: Host helper scripts mutate global user agent configs (`~/.claude/settings.json`, `~/.codex/hooks.json`) directly and `hide-trial` isolated itself via custom `HOME`.
+- **Option 1 Workaround (현재 적용)**: `HideAdapter` isolates `HOME`/`HIDE_STATE_DIR` strictly to Hide commands, while `hc` templates run headless/autonomous workers without colliding with Hide pane hooks.
+- **Option 2 Requirement (신규 통합 앱 필수 반영)**: Canonical XDG state location + per-worker hook/env sandboxing injected per spawned child session rather than mutating global user configs.
+
+## GAP-004: Three separate PTY supervisors (`herdr`, `herdr-core`/`hc`, `hide-holder`) coexist
+- **Key**: `dual-pty-runtime-fragmentation` · **Category**: `bridge` · **Severity**: `medium` · **Status**: `open` · **Occurrences**: 1
+- **Observed Symptom**: Legacy bots (`dori`, `omonyang`, `dinobot-tui`) live in `herdr`, UI panes run in `hide-holder`, and autonomous headless tasks run in `herdr-core` (`hc`), requiring per-layer health monitoring.
+- **Root Cause**: Trial coexistence between Herdr 0.9.5, Doriterm (`hc` 0.1.22), and Hide 1.2.10.
+- **Option 1 Workaround (현재 적용)**: Track 3 probes all systemd/socket/HTTP endpoints uniformly while respecting `recovery.disabled` sentinels so `autoloop` and `omonyang-recovery` never fight over restarts.
+- **Option 2 Requirement (신규 통합 앱 필수 반영)**: Single unified PTY core (`herdr-core` / Doriterm engine) hosting interactive UI tabs, legacy Slack bots, and headless autonomous workers together.
+
+## GAP-005: Work queues fragmented across 5+ stores without unified scheduling or dedupe
+- **Key**: `fragmented-work-ledgers-across-bots` · **Category**: `workflow` · **Severity**: `high` · **Status**: `mitigated` · **Occurrences**: 1
+- **Observed Symptom**: `dinobot/ingress.sqlite`, `dori/operations.sqlite`, `omo/inbox.sqlite`, `hide/missions`, `local-ci` logs, and `second-brain` backlogs have no shared task ID, lease, or trigger loop.
+- **Root Cause**: Each bot grew its own SQLite/file ledger while Hide `missions` acted as a UI map rather than a 24h event scheduler.
+- **Option 1 Workaround (현재 적용)**: `autoloop` owns a canonical SQLite ledger (`state/autoloop.sqlite`) ingesting GitHub, folder/Slack backlog signals, and health incidents with idempotent dedupe keys and leases.
+- **Option 2 Requirement (신규 통합 앱 필수 반영)**: Built-in durable work queue & webhook/cron scheduler as a first-class core subsystem of the unified Option-2 app.
+
+## GAP-006: Hide daemon defaults to 600s idle exit and `Restart=on-failure`
+- **Key**: `hide-idle-exit-and-systemd-supervision` · **Category**: `hide` · **Severity**: `medium` · **Status**: `verified` · **Occurrences**: 1
+- **Observed Symptom**: Clean idle exit (`code 0`) stopped `hided.service` permanently under `Restart=on-failure` until changed to `Restart=always`.
+- **Root Cause**: Hide upstream assumes desktop client lifetime rather than a 24h headless server daemon.
+- **Option 1 Workaround (현재 적용)**: `hided.service` patched to `Restart=always` with `HIDE_KEEP_ALIVE=1`, continuously verified by Track 3 HTTP/systemd probes.
+- **Option 2 Requirement (신규 통합 앱 필수 반영)**: Explicit `--daemon` / 24h server mode that never self-terminates on UI client disconnect and exposes `/healthz`.
+
+## GAP-007: Inconsistent `--json` flag support across Hide subcommands
+- **Key**: `hide-contract-cli-non-json-inconsistency` · **Category**: `hide` · **Severity**: `low` · **Status**: `mitigated` · **Occurrences**: 1
+- **Observed Symptom**: `hide mission show --json` and `hide ps --all --json` work, whereas `hide mission list --json` and `hide workspace info --json` error with `unknown flag` or `invalid_arguments`.
+- **Root Cause**: Mixed CLI arg parser definitions across Hide command families.
+- **Option 1 Workaround (현재 적용)**: `HideAdapter` uses curated safe subcommands (`status --json`, `access status --json`, `ps --all --json`) plus direct read-only inspection of `missions/index.json` and `core-state.json`.
+- **Option 2 Requirement (신규 통합 앱 필수 반영)**: Consistent OpenRPC / JSON-RPC daemon protocol (like `hc schema` OpenRPC 1.3.2) for every control-plane operation.
+
+## GAP-008: `hide access request` fails (`hide_unavailable`) when `clients 0` even if `hided` is running
+- **Key**: `hide-access-request-requires-active-ui-client` · **Category**: `hide` · **Severity**: `high` · **Status**: `open` · **Occurrences**: 1
+- **Observed Symptom**: `hide access request --name autoloop-bridge --no-wait --json` failed with `hide_unavailable` while `hided` PID was active on port 42561 with `clients 0`.
+- **Root Cause**: External access handshake expects an active attached UI client (`clients > 0`) rather than queueing offline requests in `hided` state.
+- **Option 1 Workaround (현재 적용)**: `autoloop-bridge` operates autonomously on `hc` (`herdr-core`) 24/7 regardless of connected browser clients and re-runs `setup-hide --request` only when the operator opens Hide UI.
+- **Option 2 Requirement (신규 통합 앱 필수 반영)**: Support headless/offline service registration in the core daemon without requiring an open browser tab.

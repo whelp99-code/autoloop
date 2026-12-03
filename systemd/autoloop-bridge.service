@@ -1,0 +1,20 @@
+[Unit]
+Description=Autoloop 24h Bridge Daemon (Hide + herdr-core/hc across GitHub, Backlog, Health)
+After=network-online.target doriface-host.service hided.service
+Wants=doriface-host.service hided.service
+
+[Service]
+Type=simple
+WorkingDirectory=/home/jm/autoloop
+Environment=HOME=/home/jm
+Environment=TMPDIR=/home/jm/.bot-tmp
+Environment=PATH=/home/jm/.bun/bin:/home/jm/.local/bin:/home/jm/.local/share/mise/shims:/usr/local/bin:/usr/bin:/bin
+ExecStart=/home/jm/.bun/bin/bun run /home/jm/autoloop/src/index.ts serve
+Restart=always
+RestartSec=5
+StandardOutput=append:/home/jm/autoloop/state/logs/daemon.log
+StandardError=append:/home/jm/autoloop/state/logs/daemon.log
+UMask=0077
+
+[Install]
+WantedBy=default.target

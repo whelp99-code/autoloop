@@ -1,0 +1,239 @@
+export type TrackType = "github" | "backlog" | "health";
+
+export type WorkItemState =
+  | "queued"
+  | "leased"
+  | "running"
+  | "verifying"
+  | "completed"
+  | "blocked"
+  | "failed"
+  | "cancelled";
+
+export type ExecutionBackend = "hc" | "hide" | "local";
+
+export type GapCategory =
+  | "bridge"
+  | "hide"
+  | "hc"
+  | "hooks"
+  | "workflow"
+  | "observability";
+
+export type GapSeverity = "high" | "medium" | "low";
+
+export type GapStatus = "open" | "mitigated" | "verified" | "deferred_to_v2";
+
+export interface RepoConfig {
+  repo: string;
+  localPath: string;
+  testCommand: string;
+  defaultBranch: string;
+}
+
+export interface HealthTargetConfig {
+  id: string;
+  kind: "systemd_unit" | "hc_core";
+  unit?: string;
+  owner: "autoloop-owned" | "shared-runtime" | "legacy-bot";
+  autoRestart: boolean;
+  httpUrl?: string;
+  unixSocket?: string;
+  disableSentinel?: string;
+}
+
+export interface AutoloopConfig {
+  schemaVersion: number;
+  workspaceRoot: string;
+  stateDir: string;
+  dbPath: string;
+  tmpDir: string;
+  tickIntervalSeconds: number;
+  leaseSeconds: number;
+  maxConcurrentExecutions: number;
+  agentBackend: {
+    primary: ExecutionBackend;
+    hidePreferredWhenConnected: boolean;
+    hcBin: string;
+    hcSocketPath: string;
+    workerCommandTemplate: string;
+    reviewerCommandTemplate: string;
+    triageCommandTemplate: string;
+    defaultWaitTimeoutSeconds: number;
+    dryDispatch: boolean;
+  };
+  hide: {
+    bin: string;
+    homeDir: string;
+    stateDir: string;
+    accessToolName: string;
+    baseUrl: string;
+    proxyUrl: string;
+    autoRequestAccess: boolean;
+  };
+  github: {
+    enabled: boolean;
+    ghBin: string;
+    scanIntervalSeconds: number;
+    maxNewTasksPerScan: number;
+    autoCreateFixBranch: boolean;
+    autoPush: boolean;
+    autoMerge: boolean;
+    autoExecuteWorkers: boolean;
+    repos: RepoConfig[];
+  };
+  backlog: {
+    enabled: boolean;
+    folder: {
+      inboxDir: string;
+      inProgressDir: string;
+      doneDir: string;
+      blockedDir: string;
+    };
+    externalBacklogSnapshots: Array<{ name: string; path: string }>;
+    slack: {
+      enabled: boolean;
+      readOnly: boolean;
+      postReplies: boolean;
+      tokenFile: string;
+      channels: string[];
+      tagPrefixes: string[];
+      localQueues: {
+        dinobotIngressDb: string;
+        doriOperationsDb: string;
+        omoInboxDb: string;
+        staleThresholdSeconds: number;
+      };
+    };
+  };
+  health: {
+    enabled: boolean;
+    checkIntervalSeconds: number;
+    consecutiveFailuresBeforeRecover: number;
+    restartBudgetWindowSeconds: number;
+    maxRestartsInWindow: number;
+    cooldownSeconds: number;
+    disableGlobalSentinel: string;
+    targets: HealthTargetConfig[];
+  };
+}
+
+export interface WorkItem {
+  id: string;
+  dedupeKey: string;
+  track: TrackType;
+  kind: string;
+  source: string;
+  repo: string | null;
+  targetRef: string | null;
+  headSha: string | null;
+  title: string;
+  description: string;
+  payload: Record<string, unknown>;
+  priority: number;
+  state: WorkItemState;
+  executionBackend: ExecutionBackend | null;
+  leaseOwner: string | null;
+  leaseExpiresAt: number | null;
+  attempts: number;
+  maxAttempts: number;
+  nextRetryAt: number | null;
+  resultSummary: string | null;
+  evidencePath: string | null;
+  branchName: string | null;
+  prNumber: number | null;
+  createdAt: number;
+  updatedAt: number;
+  completedAt: number | null;
+}
+
+export interface NewWorkItemInput {
+  dedupeKey: string;
+  track: TrackType;
+  kind: string;
+  source: string;
+  repo?: string | null;
+  targetRef?: string | null;
+  headSha?: string | null;
+  title: string;
+  description: string;
+  payload?: Record<string, unknown>;
+  priority?: number;
+  maxAttempts?: number;
+}
+
+export interface WorkRun {
+  runId: string;
+  workItemId: string;
+  backend: ExecutionBackend;
+  workerName: string;
+  terminalId: string | null;
+  hideMissionId: string | null;
+  hideAgentId: string | null;
+  cwd: string;
+  worktreePath: string | null;
+  status: "running" | "verifying" | "completed" | "failed" | "blocked";
+  exitCode: number | null;
+  receiptPath: string | null;
+  startedAt: number;
+  endedAt: number | null;
+  outputExcerpt: string | null;
+  errorMessage: string | null;
+}
+
+export interface HealthTargetState {
+  targetId: string;
+  lastStatus: "healthy" | "degraded" | "down" | "suppressed";
+  consecutiveFailures: number;
+  lastCheckedAt: number;
+  lastDetail: string;
+  restartTimestamps: number[];
+  cooldownUntil: number;
+  lastRecoveryAction: string | null;
+}
+
+export interface ImprovementGap {
+  id: string;
+  gapKey: string;
+  category: GapCategory;
+  severity: GapSeverity;
+  title: string;
+  symptom: string;
+  rootCause: string;
+  option1Workaround: string;
+  option2Requirement: string;
+  status: GapStatus;
+  occurrences: number;
+  firstSeenAt: number;
+  lastSeenAt: number;
+  evidence: Record<string, unknown>;
+}
+
+export interface HideBridgeSnapshot {
+  running: boolean;
+  pid: number | null;
+  port: number | null;
+  idleRemainingSec: number | null;
+  accessState: "connected_act" | "connected_view" | "pending" | "not_connected" | "error";
+  accessReason: string | null;
+  liveAgentCount: number;
+  openMissionCount: number;
+  registeredCheckoutCount: number;
+}
+
+export interface TickSummary {
+  startedAt: number;
+  finishedAt: number;
+  hide: HideBridgeSnapshot;
+  hcReachable: boolean;
+  healthProbed: number;
+  healthUnhealthy: number;
+  healthRecoveries: number;
+  githubEnqueued: number;
+  backlogEnqueued: number;
+  dispatched: number;
+  reconciled: number;
+  completed: number;
+  failed: number;
+  blocked: number;
+}

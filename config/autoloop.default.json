@@ -1,0 +1,219 @@
+{
+  "schemaVersion": 1,
+  "workspaceRoot": "/home/jm/autoloop",
+  "stateDir": "/home/jm/autoloop/state",
+  "dbPath": "/home/jm/autoloop/state/autoloop.sqlite",
+  "tmpDir": "/home/jm/.bot-tmp",
+  "tickIntervalSeconds": 60,
+  "leaseSeconds": 1800,
+  "maxConcurrentExecutions": 2,
+  "agentBackend": {
+    "primary": "hc",
+    "hidePreferredWhenConnected": true,
+    "hcBin": "/home/jm/.local/bin/hc",
+    "hcSocketPath": "/run/user/1000/herdr-core/default.sock",
+    "workerCommandTemplate": "autoloop-fixer",
+    "reviewerCommandTemplate": "autoloop-reviewer",
+    "triageCommandTemplate": "autoloop-triage",
+    "defaultWaitTimeoutSeconds": 300,
+    "dryDispatch": false
+  },
+  "hide": {
+    "bin": "/home/jm/hide-trial/deb/opt/hide/resources/hide",
+    "homeDir": "/home/jm/hide-trial/home",
+    "stateDir": "/home/jm/hide-trial/home/.hide/state",
+    "accessToolName": "autoloop-bridge",
+    "baseUrl": "http://127.0.0.1:42561",
+    "proxyUrl": "https://jm-omachy.alpines-goldeye.ts.net:42561",
+    "autoRequestAccess": false
+  },
+  "github": {
+    "enabled": true,
+    "ghBin": "/home/jm/.local/bin/gh",
+    "scanIntervalSeconds": 300,
+    "maxNewTasksPerScan": 6,
+    "autoCreateFixBranch": true,
+    "autoPush": false,
+    "autoMerge": false,
+    "autoExecuteWorkers": true,
+    "repos": [
+      {
+        "repo": "whelp99-code/second-brain-app",
+        "localPath": "/home/jm/orca/projects/second-brain-app",
+        "testCommand": "uv run ruff check sb tests",
+        "defaultBranch": "main"
+      },
+      {
+        "repo": "whelp99-code/jm-omo",
+        "localPath": "/home/jm/orca/projects/jm-omo",
+        "testCommand": "bun test",
+        "defaultBranch": "main"
+      },
+      {
+        "repo": "whelp99-code/dori",
+        "localPath": "/home/jm/.dori",
+        "testCommand": "",
+        "defaultBranch": "main"
+      },
+      {
+        "repo": "whelp99-code/ai-crm-project-manager",
+        "localPath": "/home/jm/orca/projects/AI-CRM+PM",
+        "testCommand": "",
+        "defaultBranch": "main"
+      },
+      {
+        "repo": "whelp99-code/mail-intelligence",
+        "localPath": "/home/jm/orca/projects/mail-intelligence",
+        "testCommand": "",
+        "defaultBranch": "main"
+      },
+      {
+        "repo": "whelp99-code/price-ai-tax",
+        "localPath": "/home/jm/orca/projects/price",
+        "testCommand": "",
+        "defaultBranch": "main"
+      },
+      {
+        "repo": "whelp99-code/Orca-JARVIS",
+        "localPath": "/home/jm/orca/projects/Orca-JARVIS",
+        "testCommand": "npm run verify",
+        "defaultBranch": "main"
+      },
+      {
+        "repo": "whelp99-code/gajae-code",
+        "localPath": "/home/jm/projects/gajae-code-runtime-repair",
+        "testCommand": "",
+        "defaultBranch": "main"
+      },
+      {
+        "repo": "whelp99-code/tether-macos",
+        "localPath": "",
+        "testCommand": "",
+        "defaultBranch": "main"
+      }
+    ]
+  },
+  "backlog": {
+    "enabled": true,
+    "folder": {
+      "inboxDir": "/home/jm/autoloop/backlog/inbox",
+      "inProgressDir": "/home/jm/autoloop/backlog/in_progress",
+      "doneDir": "/home/jm/autoloop/backlog/done",
+      "blockedDir": "/home/jm/autoloop/backlog/blocked"
+    },
+    "externalBacklogSnapshots": [
+      {
+        "name": "second-brain-company-backlog",
+        "path": "/home/jm/.local/state/second-brain/company-backlog-monitor/latest.json"
+      }
+    ],
+    "slack": {
+      "enabled": true,
+      "readOnly": true,
+      "postReplies": false,
+      "tokenFile": "/home/jm/.local/share/dinobot-mac-migration-20261024/final-tokens/bot-token",
+      "channels": ["C0C5Z4SJ309"],
+      "tagPrefixes": ["[autoloop]", "[auto-task]", "#autoloop"],
+      "localQueues": {
+        "dinobotIngressDb": "/home/jm/.local/share/slack-unattended/dinobot/ingress.sqlite",
+        "doriOperationsDb": "/home/jm/.dori/slack/operations.sqlite",
+        "omoInboxDb": "/home/jm/.omo/omonyang/durable/inbox.sqlite",
+        "staleThresholdSeconds": 2700
+      }
+    }
+  },
+  "health": {
+    "enabled": true,
+    "checkIntervalSeconds": 60,
+    "consecutiveFailuresBeforeRecover": 2,
+    "restartBudgetWindowSeconds": 1800,
+    "maxRestartsInWindow": 3,
+    "cooldownSeconds": 120,
+    "disableGlobalSentinel": "/home/jm/.omo/omonyang/recovery.disabled",
+    "targets": [
+      {
+        "id": "hided",
+        "kind": "systemd_unit",
+        "unit": "hided.service",
+        "owner": "autoloop-owned",
+        "autoRestart": true,
+        "httpUrl": "http://127.0.0.1:42561/",
+        "disableSentinel": "/home/jm/.omo/omonyang/recovery-hided.disabled"
+      },
+      {
+        "id": "hide-tailscale-proxy",
+        "kind": "systemd_unit",
+        "unit": "hide-tailscale-proxy.service",
+        "owner": "autoloop-owned",
+        "autoRestart": true,
+        "httpUrl": "https://jm-omachy.alpines-goldeye.ts.net:42561/",
+        "disableSentinel": "/home/jm/.omo/omonyang/recovery-hide-proxy.disabled"
+      },
+      {
+        "id": "doriface-host",
+        "kind": "systemd_unit",
+        "unit": "doriface-host.service",
+        "owner": "autoloop-owned",
+        "autoRestart": true,
+        "unixSocket": "/home/jm/.local/state/doriface-host/host.sock",
+        "disableSentinel": "/home/jm/.omo/omonyang/recovery-doriface.disabled"
+      },
+      {
+        "id": "herdr-core",
+        "kind": "hc_core",
+        "unixSocket": "/run/user/1000/herdr-core/default.sock",
+        "owner": "autoloop-owned",
+        "autoRestart": true,
+        "disableSentinel": "/home/jm/.omo/omonyang/recovery-hc.disabled"
+      },
+      {
+        "id": "herdr",
+        "kind": "systemd_unit",
+        "unit": "herdr.service",
+        "owner": "shared-runtime",
+        "autoRestart": false,
+        "disableSentinel": "/home/jm/.omo/omonyang/recovery-herdr.disabled"
+      },
+      {
+        "id": "dinobot",
+        "kind": "systemd_unit",
+        "unit": "dinobot.service",
+        "owner": "legacy-bot",
+        "autoRestart": false,
+        "httpUrl": "http://127.0.0.1:8786/healthz",
+        "disableSentinel": "/home/jm/.omo/omonyang/recovery-dino.disabled"
+      },
+      {
+        "id": "dinobot-ingress",
+        "kind": "systemd_unit",
+        "unit": "dinobot-ingress.service",
+        "owner": "legacy-bot",
+        "autoRestart": false,
+        "disableSentinel": "/home/jm/.omo/omonyang/recovery-dino.disabled"
+      },
+      {
+        "id": "dori-slack-watch",
+        "kind": "systemd_unit",
+        "unit": "dori-slack-watch.service",
+        "owner": "legacy-bot",
+        "autoRestart": false,
+        "disableSentinel": "/home/jm/.omo/omonyang/recovery-dori.disabled"
+      },
+      {
+        "id": "omonyang-slack-listen",
+        "kind": "systemd_unit",
+        "unit": "omonyang-slack-listen.service",
+        "owner": "legacy-bot",
+        "autoRestart": false,
+        "disableSentinel": "/home/jm/.omo/omonyang/recovery-omonyang.disabled"
+      },
+      {
+        "id": "company-controller",
+        "kind": "systemd_unit",
+        "unit": "company-controller.service",
+        "owner": "shared-runtime",
+        "autoRestart": false
+      }
+    ]
+  }
+}

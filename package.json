@@ -1,0 +1,17 @@
+{
+  "name": "autoloop-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "bun run src/index.ts serve",
+    "tick": "bun run src/index.ts tick",
+    "status": "bun run src/index.ts status",
+    "doctor": "bun run src/index.ts doctor",
+    "setup-hide": "bun run src/index.ts setup-hide",
+    "report": "bun run src/index.ts report",
+    "enqueue": "bun run src/index.ts enqueue",
+    "gap": "bun run src/index.ts gap",
+    "test": "bun test tests"
+  }
+}

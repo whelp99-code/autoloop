@@ -1,0 +1,16 @@
+state/*.sqlite*
+state/logs/
+state/worktrees/
+state/receipts/
+state/latest-status.json
+state/latest-status.md
+backlog/inbox/*
+!backlog/inbox/.gitkeep
+backlog/in_progress/*
+!backlog/in_progress/.gitkeep
+backlog/done/*
+!backlog/done/.gitkeep
+backlog/blocked/*
+!backlog/blocked/.gitkeep
+*.log
+.DS_Store
