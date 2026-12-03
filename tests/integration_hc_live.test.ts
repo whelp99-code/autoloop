@@ -19,6 +19,12 @@ describe("Live herdr-core (hc) integration", () => {
     cfg.workspaceRoot = tmpBase;
     cfg.stateDir = join(tmpBase, "state");
     cfg.dbPath = join(tmpBase, "state", "test.sqlite");
+    cfg.knowledge = {
+      rawDir: join(tmpBase, "state", "raw"),
+      knowledgeDir: join(tmpBase, "knowledge"),
+      reportsDir: join(tmpBase, "state", "reports"),
+      syncToHideMemory: false,
+    };
     cfg.backlog.folder = {
       inboxDir: join(tmpBase, "inbox"),
       inProgressDir: join(tmpBase, "in_progress"),
