@@ -2,8 +2,11 @@ state/*.sqlite*
 state/logs/
 state/worktrees/
 state/receipts/
+state/raw/
+state/reports/
 state/latest-status.json
 state/latest-status.md
+knowledge/*.md
 backlog/inbox/*
 !backlog/inbox/.gitkeep
 backlog/in_progress/*

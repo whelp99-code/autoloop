@@ -21,6 +21,7 @@ export function writeStatusReport(
   const activeRuns = store.listActiveRuns();
   const recentQueued = store.listWorkItems({ state: "queued", limit: 10 });
   const recentCompleted = store.listWorkItems({ state: "completed", limit: 10 });
+  const knowledgeNotes = store.listKnowledgeNotes(5);
 
   const payload = {
     generatedAt: Date.now(),
@@ -30,6 +31,7 @@ export function writeStatusReport(
     activeRunsCount: activeRuns.length,
     healthTargets,
     gapCount: gaps.length,
+    knowledgeCount: knowledgeNotes.length,
   };
 
   const lines: string[] = [
@@ -37,9 +39,11 @@ export function writeStatusReport(
     "",
     `- **Generated**: ${payload.generatedAtKst}`,
     `- **herdr-core (hc)**: ${resolvedTick ? (resolvedTick.hcReachable ? "REACHABLE" : "UNREACHABLE") : "unknown"}`,
+    `- **Doriterm Hub (\`autoloop-hub\`)**: ${resolvedTick?.hubRunning ? `RUNNING (${resolvedTick.hubAddress ?? "autoloop-hub"})` : "STOPPED"}`,
     `- **Hide daemon**: ${resolvedTick ? (resolvedTick.hide.running ? `RUNNING (pid=${resolvedTick.hide.pid}, port=${resolvedTick.hide.port}, idle=${resolvedTick.hide.idleRemainingSec ?? "?"}s, access=${resolvedTick.hide.accessState}, checkouts=${resolvedTick.hide.registeredCheckoutCount})` : "STOPPED") : "unknown"}`,
     `- **Active Runs**: ${activeRuns.length} / ${config.maxConcurrentExecutions}`,
     `- **Tracked Option-2 Gaps**: ${gaps.length} (see [IMPROVEMENTS.md](./IMPROVEMENTS.md))`,
+    `- **Knowledge Notes**: ${store.listKnowledgeNotes(500).length} (see [knowledge/index.md](./knowledge/index.md))`,
     "",
     "## Queue Summary",
     "",

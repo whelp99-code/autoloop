@@ -1,5 +1,5 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "workspaceRoot": "/home/jm/autoloop",
   "stateDir": "/home/jm/autoloop/state",
   "dbPath": "/home/jm/autoloop/state/autoloop.sqlite",
@@ -26,6 +26,58 @@
     "baseUrl": "http://127.0.0.1:42561",
     "proxyUrl": "https://jm-omachy.alpines-goldeye.ts.net:42561",
     "autoRequestAccess": false
+  },
+  "ovis": {
+    "enabled": true,
+    "herdrBin": "/home/jm/.local/bin/herdr",
+    "botPanes": [
+      {
+        "id": "gajaegun",
+        "paneId": "w2:p1",
+        "expectedCmd": "gjc",
+        "cwd": "/home/jm/projects/gajaegun"
+      },
+      {
+        "id": "dinobot",
+        "paneId": "wG:p1",
+        "expectedCmd": "dinobot",
+        "cwd": "/home/jm/.dinobot"
+      },
+      {
+        "id": "omonyang",
+        "paneId": "wR:p2",
+        "expectedCmd": "오모냥",
+        "cwd": "/home/jm/.omo/omonyang"
+      },
+      {
+        "id": "dori",
+        "paneId": "wW:p1",
+        "expectedCmd": "dori",
+        "cwd": "/home/jm/.dori"
+      },
+      {
+        "id": "superdori",
+        "paneId": "w11:p1",
+        "expectedCmd": "superagent",
+        "cwd": "/home/jm/superagent-work"
+      }
+    ],
+    "allowUnsafeSendWithoutConfirm": false
+  },
+  "hub": {
+    "enabled": true,
+    "autoEnsure": true,
+    "sessionName": "autoloop-hub",
+    "template": "autoloop-hub",
+    "cwd": "/home/jm/autoloop",
+    "plannerBin": "/home/jm/.local/bin/claude",
+    "aiWorkerEnabled": true
+  },
+  "knowledge": {
+    "rawDir": "/home/jm/autoloop/state/raw",
+    "knowledgeDir": "/home/jm/autoloop/knowledge",
+    "reportsDir": "/home/jm/autoloop/state/reports",
+    "syncToHideMemory": true
   },
   "github": {
     "enabled": true,
@@ -213,6 +265,42 @@
         "unit": "company-controller.service",
         "owner": "shared-runtime",
         "autoRestart": false
+      },
+      {
+        "id": "ovis-dori",
+        "kind": "ovis_pane",
+        "paneId": "wW:p1",
+        "expectedCmd": "dori",
+        "owner": "legacy-bot",
+        "autoRestart": false,
+        "disableSentinel": "/home/jm/.omo/omonyang/recovery-dori.disabled"
+      },
+      {
+        "id": "ovis-omonyang",
+        "kind": "ovis_pane",
+        "paneId": "wR:p2",
+        "expectedCmd": "오모냥",
+        "owner": "legacy-bot",
+        "autoRestart": false,
+        "disableSentinel": "/home/jm/.omo/omonyang/recovery-omonyang.disabled"
+      },
+      {
+        "id": "ovis-dinobot-tui",
+        "kind": "ovis_pane",
+        "paneId": "wG:p1",
+        "expectedCmd": "dinobot",
+        "owner": "legacy-bot",
+        "autoRestart": false,
+        "disableSentinel": "/home/jm/.omo/omonyang/recovery-dino.disabled"
+      },
+      {
+        "id": "ovis-gajaegun",
+        "kind": "ovis_pane",
+        "paneId": "w2:p1",
+        "expectedCmd": "gjc",
+        "owner": "legacy-bot",
+        "autoRestart": false,
+        "disableSentinel": "/home/jm/.omo/omonyang/recovery-gajaeway.disabled"
       }
     ]
   }

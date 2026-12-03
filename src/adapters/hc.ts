@@ -248,4 +248,14 @@ export class HcAdapter {
     const res = await this.runner.exec(["kill", target]);
     return res.exitCode === 0;
   }
+
+  async send(target: string, text: string): Promise<boolean> {
+    const res = await this.runner.exec(["send", target, text], { timeoutMs: 25_000 });
+    return res.exitCode === 0;
+  }
+
+  async keys(target: string, ...keys: string[]): Promise<boolean> {
+    const res = await this.runner.exec(["keys", target, ...keys], { timeoutMs: 10_000 });
+    return res.exitCode === 0;
+  }
 }

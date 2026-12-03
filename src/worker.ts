@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { HcAdapter } from "./adapters/hc.ts";
 import { loadConfig } from "./config.ts";
+import { appendRawRecord, buildKnowledgeContextSnippet } from "./knowledge.ts";
 import { AutoloopStore } from "./store.ts";
 
 interface CliArgs {
@@ -72,6 +73,43 @@ async function execShell(
   };
 }
 
+async function execClaudeWorker(
+  plannerBin: string,
+  prompt: string,
+  cwd: string,
+  timeoutMs = 240_000,
+): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+  const proc = Bun.spawn(
+    [plannerBin, "-p", "--output-format", "text", "--permission-mode", "acceptEdits", prompt],
+    {
+      cwd,
+      env: { ...process.env, HOME: "/home/jm", NO_COLOR: "1" },
+      stdout: "pipe",
+      stderr: "pipe",
+    },
+  );
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    try {
+      proc.kill();
+    } catch {
+      // ignore
+    }
+  }, timeoutMs);
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ]);
+  clearTimeout(timer);
+  return {
+    exitCode: timedOut ? 124 : exitCode,
+    stdout: stdout.slice(-12000),
+    stderr: (timedOut ? `${stderr}\n[timeout after ${timeoutMs}ms]` : stderr).slice(-4000),
+  };
+}
+
 async function runWorker(): Promise<number> {
   const args = parseArgs(process.argv.slice(2));
   const config = loadConfig();
@@ -106,7 +144,72 @@ async function runWorker(): Promise<number> {
     let summary = `Processed ${item.track}:${item.kind}`;
     const details: Record<string, unknown> = { cwd };
 
-    if (item.track === "github") {
+    if (item.track === "goal") {
+      const shellCmd =
+        typeof item.payload.shellCommand === "string" ? item.payload.shellCommand.trim() : "";
+
+      if (shellCmd) {
+        const cmdRes = await execShell(shellCmd, cwd, 180_000);
+        details.shellCommand = shellCmd;
+        details.shellExitCode = cmdRes.exitCode;
+        sections.push(
+          `## Step Shell Verification (\`${shellCmd}\`)`,
+          `- Exit code: \`${cmdRes.exitCode}\``,
+          "```",
+          `${cmdRes.stdout}\n${cmdRes.stderr}`.trim() || "(no output)",
+          "```",
+          "",
+        );
+        outcome = cmdRes.exitCode === 0 ? "completed" : "failed";
+        summary = cmdRes.exitCode === 0 ? "Goal step shell check passed" : `Goal step shell failed (exit ${cmdRes.exitCode})`;
+      } else if (config.hub.aiWorkerEnabled) {
+        const depNotes = item.dependsOn
+          .map((id) => store.getWorkItem(id))
+          .filter((d): d is NonNullable<typeof d> => d !== null)
+          .map((d) => `- Dependency ${d.stepIndex} (${d.title}): [${d.state}] ${d.resultSummary ?? ""}`);
+        const kbSnippet = buildKnowledgeContextSnippet(store, `${item.title} ${item.description}`, 3);
+        const prompt = [
+          `You are executing autonomous sub-task #${item.stepIndex} (${String(item.payload.role ?? "worker")}) inside ${cwd}.`,
+          `Parent goal: ${String(item.payload.goalText ?? item.description)}`,
+          depNotes.length > 0 ? `Completed prerequisite results:\n${depNotes.join("\n")}` : "",
+          kbSnippet,
+          "Safety policy: Never force-push, auto-merge PRs, restart unrelated bots, or post to Slack.",
+          `Sub-task instructions:\n${String(item.payload.prompt ?? item.description)}`,
+          "Respond with concrete findings, exact file paths/commands verified, and a 1-line summary at the end.",
+        ]
+          .filter(Boolean)
+          .join("\n\n");
+
+        const aiRes = await execClaudeWorker(config.hub.plannerBin, prompt, cwd, 240_000);
+        details.aiExitCode = aiRes.exitCode;
+        sections.push(
+          "## AI Step Execution Output",
+          `- Exit code: \`${aiRes.exitCode}\``,
+          "```",
+          `${aiRes.stdout}\n${aiRes.stderr}`.trim() || "(no output)",
+          "```",
+          "",
+        );
+        if (existsSync(join(cwd, ".git"))) {
+          const diff = await execShell("git diff --stat && git status --short", cwd, 10_000);
+          sections.push("## Git Worktree Changes", "```", diff.stdout.trim() || "(clean)", "```", "");
+        }
+        if (aiRes.exitCode !== 0) {
+          outcome = "failed";
+          summary = `AI step worker failed (exit ${aiRes.exitCode})`;
+        } else {
+          const lastNonEmpty = aiRes.stdout
+            .split(/\r?\n/)
+            .map((l) => l.trim())
+            .filter(Boolean)
+            .slice(-1)[0];
+          summary = (lastNonEmpty || "AI step completed cleanly").slice(0, 220);
+        }
+      } else {
+        sections.push("## Step Handled (AI disabled mode)", "- Recorded structured sub-task plan.", "");
+        summary = `Completed goal step '${item.title}' (non-AI mode)`;
+      }
+    } else if (item.track === "github") {
       const url = typeof item.payload.url === "string" ? item.payload.url : "";
       const repo = item.repo ?? "";
       const prNum = typeof item.payload.prNumber === "number" ? item.payload.prNumber : null;
@@ -150,7 +253,6 @@ async function runWorker(): Promise<number> {
         );
         if (testRes.exitCode !== 0 && item.kind === "pr_fix") {
           summary = `Reproduced local test failure (exit ${testRes.exitCode}) on ${item.targetRef}; patch requires review/fix`;
-          // Still completes triage & reproduction receipt cleanly unless explicitly marked failed
           details.reproducedFailure = true;
         } else {
           summary = `Verified ${item.repo} ${item.targetRef} (test exit=${testRes.exitCode})`;
@@ -180,7 +282,6 @@ async function runWorker(): Promise<number> {
           summary = `Backlog command succeeded (exit 0)`;
         }
       } else {
-        // Optional hc template verification check cleanly recorded
         const hc = new HcAdapter(config);
         const templates = await hc.listTemplates();
         details.availableTemplates = templates.map((t) => t.name);
@@ -221,6 +322,19 @@ async function runWorker(): Promise<number> {
     };
     writeFileSync(args.receiptJson, JSON.stringify(receiptPayload, null, 2), "utf-8");
     writeFileSync(args.receiptMd, sections.join("\n"), "utf-8");
+
+    appendRawRecord(config, store, {
+      itemId: item.id,
+      runId: args.runId,
+      track: item.track,
+      eventKind: "worker.executed",
+      payload: {
+        outcome,
+        summary,
+        receiptMd: args.receiptMd,
+        details,
+      },
+    });
 
     console.log(`AUTOLOOP_RECEIPT outcome=${outcome} summary=${summary}`);
     return outcome === "failed" ? 1 : 0;

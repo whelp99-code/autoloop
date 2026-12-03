@@ -1,4 +1,4 @@
-export type TrackType = "github" | "backlog" | "health";
+export type TrackType = "goal" | "github" | "backlog" | "health";
 
 export type WorkItemState =
   | "queued"
@@ -33,13 +33,22 @@ export interface RepoConfig {
 
 export interface HealthTargetConfig {
   id: string;
-  kind: "systemd_unit" | "hc_core";
+  kind: "systemd_unit" | "hc_core" | "ovis_pane";
   unit?: string;
+  paneId?: string;
+  expectedCmd?: string;
   owner: "autoloop-owned" | "shared-runtime" | "legacy-bot";
   autoRestart: boolean;
   httpUrl?: string;
   unixSocket?: string;
   disableSentinel?: string;
+}
+
+export interface OvisBotPaneConfig {
+  id: string;
+  paneId: string;
+  expectedCmd: string;
+  cwd: string;
 }
 
 export interface AutoloopConfig {
@@ -70,6 +79,27 @@ export interface AutoloopConfig {
     baseUrl: string;
     proxyUrl: string;
     autoRequestAccess: boolean;
+  };
+  ovis: {
+    enabled: boolean;
+    herdrBin: string;
+    botPanes: OvisBotPaneConfig[];
+    allowUnsafeSendWithoutConfirm: boolean;
+  };
+  hub: {
+    enabled: boolean;
+    autoEnsure: boolean;
+    sessionName: string;
+    template: string;
+    cwd: string;
+    plannerBin: string;
+    aiWorkerEnabled: boolean;
+  };
+  knowledge: {
+    rawDir: string;
+    knowledgeDir: string;
+    reportsDir: string;
+    syncToHideMemory: boolean;
   };
   github: {
     enabled: boolean;
@@ -133,6 +163,9 @@ export interface WorkItem {
   priority: number;
   state: WorkItemState;
   executionBackend: ExecutionBackend | null;
+  parentItemId: string | null;
+  dependsOn: string[];
+  stepIndex: number;
   leaseOwner: string | null;
   leaseExpiresAt: number | null;
   attempts: number;
@@ -160,6 +193,10 @@ export interface NewWorkItemInput {
   payload?: Record<string, unknown>;
   priority?: number;
   maxAttempts?: number;
+  parentItemId?: string | null;
+  dependsOn?: string[];
+  stepIndex?: number;
+  initialState?: WorkItemState;
 }
 
 export interface WorkRun {
@@ -221,11 +258,27 @@ export interface HideBridgeSnapshot {
   registeredCheckoutCount: number;
 }
 
+export interface KnowledgeNote {
+  id: string;
+  topicKey: string;
+  title: string;
+  repo: string | null;
+  summary: string;
+  contentMd: string;
+  sourceItemIds: string[];
+  rawPaths: string[];
+  hits: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export interface TickSummary {
   startedAt: number;
   finishedAt: number;
   hide: HideBridgeSnapshot;
   hcReachable: boolean;
+  hubRunning?: boolean;
+  hubAddress?: string | null;
   healthProbed: number;
   healthUnhealthy: number;
   healthRecoveries: number;

@@ -1,0 +1,201 @@
+import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import type { HideAdapter } from "./adapters/hide.ts";
+import type { AutoloopStore } from "./store.ts";
+import type { AutoloopConfig, KnowledgeNote, TrackType, WorkItem } from "./types.ts";
+
+export interface RawEventInput {
+  itemId: string;
+  runId?: string | null;
+  track: TrackType;
+  eventKind: string;
+  payload: Record<string, unknown>;
+}
+
+export function appendRawRecord(
+  config: AutoloopConfig,
+  store: AutoloopStore,
+  entry: RawEventInput,
+  now = Date.now(),
+): { rawId: string; filePath: string } {
+  const itemRawDir = join(config.knowledge.rawDir, entry.itemId);
+  mkdirSync(itemRawDir, { recursive: true, mode: 0o700 });
+  const filePath = join(itemRawDir, "events.jsonl");
+
+  const lineObj = {
+    ts: now,
+    tsKst: new Date(now).toLocaleString("sv-SE", { timeZone: "Asia/Seoul" }),
+    itemId: entry.itemId,
+    runId: entry.runId ?? null,
+    track: entry.track,
+    eventKind: entry.eventKind,
+    payload: entry.payload,
+  };
+  appendFileSync(filePath, `${JSON.stringify(lineObj)}\n`, "utf-8");
+
+  const rawId = store.insertRawRecord({
+    itemId: entry.itemId,
+    runId: entry.runId ?? null,
+    track: entry.track,
+    eventKind: entry.eventKind,
+    payload: entry.payload,
+    rawFilePath: filePath,
+    createdAt: now,
+  });
+
+  return { rawId, filePath };
+}
+
+function slugifyTopic(topicKey: string): string {
+  return (
+    topicKey
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, "-")
+      .replace(/^-|-$/g, "")
+      .slice(0, 64) || "general"
+  );
+}
+
+export function writeKnowledgeFiles(config: AutoloopConfig, store: AutoloopStore): void {
+  mkdirSync(config.knowledge.knowledgeDir, { recursive: true, mode: 0o700 });
+  const notes = store.listKnowledgeNotes(200);
+
+  for (const n of notes) {
+    const file = join(config.knowledge.knowledgeDir, `${slugifyTopic(n.topicKey)}.md`);
+    const md = [
+      `# ${n.title}`,
+      "",
+      `- **Topic Key**: \`${n.topicKey}\``,
+      `- **Repo**: \`${n.repo ?? "global"}\``,
+      `- **Hits**: ${n.hits}`,
+      `- **Updated (KST)**: \`${new Date(n.updatedAt).toLocaleString("sv-SE", { timeZone: "Asia/Seoul" })} KST\``,
+      `- **Source Work Items**: ${n.sourceItemIds.map((id) => `\`${id}\``).join(", ") || "none"}`,
+      "",
+      "## Summary",
+      n.summary,
+      "",
+      "## Learned Knowledge",
+      n.contentMd,
+      "",
+    ].join("\n");
+    writeFileSync(file, md, "utf-8");
+  }
+
+  const indexLines: string[] = [
+    "# Autoloop Knowledge Base (`knowledge/index.md`)",
+    "",
+    `실행 완료/실패 RAW 로그에서 자동 증류된 누적 지식 카드 **${notes.length}건**입니다.`,
+    "",
+    "| Topic Key | Repo | Hits | Summary | File |",
+    "| --- | --- | ---: | --- | --- |",
+  ];
+  for (const n of notes) {
+    const fname = `${slugifyTopic(n.topicKey)}.md`;
+    indexLines.push(
+      `| \`${n.topicKey}\` | \`${n.repo ?? "global"}\` | ${n.hits} | ${n.summary.replace(/\|/g, "/").slice(0, 80)} | [${fname}](./${fname}) |`,
+    );
+  }
+  writeFileSync(join(config.knowledge.knowledgeDir, "index.md"), `${indexLines.join("\n")}\n`, "utf-8");
+}
+
+export function distillKnowledgeFromItem(
+  config: AutoloopConfig,
+  store: AutoloopStore,
+  item: WorkItem,
+  params: {
+    outcome: "completed" | "failed" | "blocked";
+    summary: string;
+    detailsText?: string;
+    rawFilePath?: string | null;
+  },
+  now = Date.now(),
+): KnowledgeNote {
+  const repoSlug = item.repo ? item.repo.replace("/", "_") : item.track;
+  const topicKey = `${item.track}:${repoSlug}:${item.kind}`;
+  const title = item.repo
+    ? `Learned patterns for ${item.repo} (${item.kind})`
+    : `Learned patterns for ${item.track}/${item.kind}`;
+
+  const existing = store.getKnowledgeNote(topicKey);
+  const entryHeading = `### [${new Date(now).toLocaleString("sv-SE", { timeZone: "Asia/Seoul" })} KST] ${item.title} (${params.outcome})`;
+  const newBlock = [
+    entryHeading,
+    `- **Item**: \`${item.id}\` · **Target**: \`${item.targetRef ?? "-"}\``,
+    `- **Outcome Summary**: ${params.summary}`,
+    params.detailsText ? `- **Key Observation**: ${params.detailsText.slice(0, 400).replace(/\n+/g, " ")}` : "",
+  ]
+    .filter(Boolean)
+    .join("\n");
+
+  const combinedBody = existing
+    ? [newBlock, "", ...existing.contentMd.split("\n").slice(0, 120)].join("\n")
+    : newBlock;
+
+  const note = store.upsertKnowledgeNote(
+    {
+      topicKey,
+      title,
+      repo: item.repo,
+      summary: params.summary.slice(0, 240),
+      contentMd: combinedBody,
+      sourceItemId: item.id,
+      rawPath: params.rawFilePath ?? null,
+    },
+    now,
+  );
+
+  writeKnowledgeFiles(config, store);
+  return note;
+}
+
+export async function maybeSyncKnowledgeToHideMemory(
+  config: AutoloopConfig,
+  hide: HideAdapter,
+  hideConnectedAct: boolean,
+  note: KnowledgeNote,
+): Promise<{ synced: boolean; detail: string }> {
+  if (!config.knowledge.syncToHideMemory || !hideConnectedAct) {
+    return { synced: false, detail: "hide access not connected_act" };
+  }
+  const cwd = hide.pickRegisteredCwd();
+  if (!cwd) {
+    return { synced: false, detail: "no registered checkout in Hide" };
+  }
+  const text = `[Autoloop Knowledge] (${note.topicKey}) ${note.summary}`;
+  const proc = Bun.spawn([config.hide.bin, "memory", "add", text], {
+    cwd,
+    env: {
+      ...process.env,
+      HOME: config.hide.homeDir,
+      HIDE_STATE_DIR: config.hide.stateDir,
+      HIDE_ACCESS: config.hide.accessToolName,
+      NO_COLOR: "1",
+    },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, code] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ]);
+  return {
+    synced: code === 0,
+    detail: (stdout || stderr).trim().slice(0, 200),
+  };
+}
+
+export function buildKnowledgeContextSnippet(
+  store: AutoloopStore,
+  query: string,
+  limit = 4,
+): string {
+  const matches = store.searchKnowledge(query, limit);
+  if (matches.length === 0) return "";
+  return [
+    "### Prior Learned Knowledge (Auto-Injected)",
+    ...matches.map(
+      (m) => `- [${m.topicKey}] (${m.hits}x): ${m.summary}`,
+    ),
+  ].join("\n");
+}

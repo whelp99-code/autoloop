@@ -1,40 +1,48 @@
 # autoloop-bridge (`/home/jm/autoloop`)
 
-**Hide (UI/Mission 협업) + Doriterm/`hc` (`herdr-core` 24시간 지속 실행)** 병렬 1안 아키텍처를 구현한 전용 24시간 자율 실행/협업 워크스페이스입니다. 동시에 운영 중 발견되는 불편사항과 한계를 `IMPROVEMENTS.md`와 SQLite에 누적 기록해 추후 **2안(통합 앱)** 개발 요구사항으로 연결합니다.
+**단일 입구(Doriterm `autoloop-hub` · `hc`)**에서 **도리텀(`doriface-host` + `hc`) + Hide(`hided`) + Ovis(`herdr` 봇들)**를 하나의 흐름으로 연결하고, 24시간 GitHub·백로그·헬스 루프와 **자연어 목표 자동 분해·실행·보고 + RAW→지식화**까지 처리하는 전용 브릿지 워크스페이스입니다.
 
-## 포함된 3개 트랙
+## 아키텍처 요약
 
-1. **Track 1 — GitHub PR / Issue / CI 자동 점검·수정** (`src/tracks/github.ts`)
-   - 감시 대상 9개 저장소(`second-brain-app`, `jm-omo`, `dori`, `ai-crm-project-manager`, `mail-intelligence`, `price-ai-tax`, `Orca-JARVIS`, `gajae-code`, `tether-macos`)
-   - 실패한 체크/충돌 PR·메인 CI 실패·신규 이슈를 SHA 기반 중복 제거로 큐잉하고 격리된 `git worktree`(`state/worktrees/`)에서 테스트·점검 실행
-   - 무단 자동 머지/강제 푸시 금지 (`autoPush=false`, `autoMerge=false`)
-2. **Track 2 — Slack / 지정 폴더 백로그 자동 처리** (`src/tracks/backlog.ts`)
-   - 지정 폴더 `/home/jm/autoloop/backlog/inbox/` (`.md` / `.json`) 자동 수거 → `in_progress/` → `done/` 또는 `blocked/`
-   - Slack 읽기 전용(`conversations.history` 태그 백로그 `[autoloop]`, `[auto-task]`, `#autoloop`) + `dinobot`/`dori`/`omonyang`/`second-brain` 장기 미처리 큐 관찰
-3. **Track 3 — 서버 / 봇 헬스체크 & 안전 자동 복구** (`src/tracks/health.ts`)
-   - `hided.service`, `hide-tailscale-proxy.service`, `doriface-host.service`, `herdr-core` 소켓, `herdr.service`, `dinobot`(`/healthz`), `dinobot-ingress`, `dori-slack-watch`, `omonyang-slack-listen`, `company-controller` 점검
-   - 연속 2회 실패 후 재시작, 30분 내 최대 3회 제한, 120초 쿨다운, `recovery*.disabled` 센티널 파일 준수
+- **단일 입구**: 도리텀(`https://app.doriterm.com`)에 항상 살아있는 `autoloop-hub` 세션 (`hc` 터미널, `bun run hub status`)
+- **4개 연결 트랙**:
+  1. **Goal (`src/tracks/goal.ts`)**: `bun run ask "..."` 또는 `backlog/inbox/goal-*.md` 자연어 지시 → AI 플래너 자동 분해(DAG 의존성 포함) → 격리 `hc` AI 워커 실행 → 종합 보고서(`/home/jm/autoloop/state/reports/`) 생성
+  2. **GitHub (`src/tracks/github.ts`)**: 9개 레포 PR/이슈/CI 실패 스캔 및 격리 `git worktree` 검증 (무단 push/merge 금지)
+  3. **Backlog (`src/tracks/backlog.ts`)**: `backlog/inbox/`(`.md`/`.json`) + Slack 읽기 감시 + 봇 지연 큐 관찰
+  4. **Health + Ovis (`src/tracks/health.ts`, `src/adapters/herdr.ts`)**: 14개 타깃(`hided`, `hide-tailscale-proxy`, `doriface-host`, `herdr-core`, `herdr`, `dinobot`, `dori-slack-watch`, `omonyang-slack-listen`, `company-controller`, `ovis-dori`, `ovis-omonyang`, `ovis-dinobot-tui`, `ovis-gajaegun`) 60초 감시 + 안전 복구
+- **RAW 저장 → 지식화 (`src/knowledge.ts`)**:
+  - 모든 실행 RAW 이벤트 → `state/raw/<itemId>/events.jsonl` & SQLite `raw_records`
+  - 자동 증류 지식 카드 → `knowledge/index.md` & `knowledge/*.md` + SQLite FTS5 (`bun run knowledge search "..."`, Hide `Act` 연결 시 `hide memory add` 자동 미러링)
+- **Ovis (`herdr`) 봇 브릿지 (`src/adapters/herdr.ts`)**:
+  - 기존 운영 봇(`가재군 w2:p1`, `디노봇 wG:p1`, `오모냥 wR:p2`, `도리 wW:p1`, `슈퍼도리 w11:p1`)은 안정성 보장을 위해 Ovis/`herdr`에 유지한 채 읽기·상태 감시 및 `--confirm` 안전 전달로 연결
 
 ## 주요 명령
 
 ```bash
 cd /home/jm/autoloop
-bun run doctor            # hc / Hide / 모든 헬스 타깃 즉시 진단
-bun run setup-hide        # Hide 외부 접근 상태 확인 (--request 붙이면 승인 요청 전송)
-bun run tick --force-github  # 전체 1사이클(헬스+백로그+GitHub+워커실행+리포트) 수동 실행
-bun run status            # 최신 상태 보고서(state/latest-status.md) 출력
-bun run enqueue --title "작업제목" --command "echo ok"
-bun run gap list          # 누적 보완사항(IMPROVEMENTS.md / SQLite) 조회
-bun test                  # 전체 단위 + 실제 hc 통합 테스트 실행 (tests/)
+bun run ask "이 저장소 최근 변경 요약하고 테스트 돌려줘" --repo whelp99-code/jm-omo --sync
+bun run hub status            # Doriterm 상시 허브(autoloop-hub) 상태
+bun run hub read --lines 40   # 허브 터미널 최근 출력 보기
+bun run ovis status           # Ovis(herdr) 워크스페이스 & 봇 5종 상태 조회
+bun run knowledge search "parser"  # 누적 지식 검색
+bun run status                # 전체 현황판(state/latest-status.md)
+bun run doctor                # 전체 정밀 진단
+bun run gap list              # 1안->2안 보완사항(IMPROVEMENTS.md)
+bun test                      # 전체 테스트 스위트 (tests/)
 ```
 
-## Hide 연동 승인(선택 — 1회 UI 클릭)
+## 아침 1회 연결 (도리텀 & Hide UI)
 
-- `hide status`는 연결되어 있으나, `hide` CLI 외부 도구 권한(`hide access`)은 Hide Web UI (`Settings > External tools`)에서 1회 `Approve (Act)` 승인이 필요합니다.
-- 승인 전에도 모든 24시간 워커는 **`hc` (`herdr-core`)** 백엔드로 정상 가동되며, 승인 완료 즉시 `HideAdapter`가 자동으로 활성화됩니다.
+```bash
+# 1. 도리텀 (app.doriterm.com) 페어링 (MCP는 이미 활성화됨)
+/home/jm/autoloop/scripts/pair-doriterm.sh
+
+# 2. Hide 웹 UI 접속 주소 확인 후, UI를 연 상태에서 Act 권한 요청
+/home/jm/autoloop/scripts/connect-hide.sh
+```
 
 ## 관련 문서
 
-- [DESIGN.md](./DESIGN.md) — 1안 브릿지 구조 및 2안 통합 앱 아키텍처 청사진
-- [IMPROVEMENTS.md](./IMPROVEMENTS.md) — 실시간 동기화되는 1안 보완사항 & 2안 반영 리스트
+- [DESIGN.md](./DESIGN.md) — 1안 브릿지 전체 구조 및 2안 통합 앱 청사진
+- [IMPROVEMENTS.md](./IMPROVEMENTS.md) — 1안 운영 갭 & 2안 요구사항 추적기
 - [backlog/README.md](./backlog/README.md) — 지정 폴더 백로그 투입 가이드

@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { createConnection } from "node:net";
 import type { HealthTargetConfig } from "../types.ts";
 import type { HcAdapter } from "./hc.ts";
+import type { HerdrBridgeAdapter } from "./herdr.ts";
 
 export interface ProbeResult {
   targetId: string;
@@ -88,6 +89,7 @@ export class SystemdHealthAdapter {
   constructor(
     private readonly hc: HcAdapter,
     runner?: SystemdRunner,
+    private readonly herdr?: HerdrBridgeAdapter,
   ) {
     this.runner = runner ?? {
       exec: defaultSystemdExec,
@@ -112,6 +114,24 @@ export class SystemdHealthAdapter {
         healthy: ping.ok,
         suppressed,
         detail: ping.ok ? `hc RPC ok (${ping.version ?? "unknown"})` : `hc RPC failed: ${ping.error ?? "unknown"}`,
+      };
+    }
+
+    if (target.kind === "ovis_pane") {
+      if (!this.herdr || !target.paneId) {
+        return {
+          targetId: target.id,
+          healthy: false,
+          suppressed,
+          detail: "herdr bridge adapter or paneId not configured",
+        };
+      }
+      const res = await this.herdr.checkPaneProcess(target.paneId, target.expectedCmd);
+      return {
+        targetId: target.id,
+        healthy: res.healthy,
+        suppressed,
+        detail: res.detail,
       };
     }
 

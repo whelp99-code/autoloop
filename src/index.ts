@@ -2,14 +2,18 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { GhAdapter } from "./adapters/gh.ts";
 import { HcAdapter } from "./adapters/hc.ts";
+import { HerdrBridgeAdapter } from "./adapters/herdr.ts";
 import { HideAdapter } from "./adapters/hide.ts";
 import { SlackReadAdapter } from "./adapters/slack.ts";
 import { SystemdHealthAdapter } from "./adapters/systemd.ts";
 import { loadConfig } from "./config.ts";
+import { ensureHubSession, getHubStatus } from "./hub.ts";
 import { seedInitialGaps, writeImprovementsFile } from "./improvements.ts";
+import { writeKnowledgeFiles } from "./knowledge.ts";
 import { AutoloopOrchestrator } from "./orchestrator.ts";
 import { writeStatusReport } from "./report.ts";
 import { AutoloopStore } from "./store.ts";
+import { submitNaturalGoal } from "./tracks/goal.ts";
 
 function buildContext() {
   const config = loadConfig();
@@ -21,9 +25,19 @@ function buildContext() {
   const hide = new HideAdapter(config);
   const gh = new GhAdapter(config);
   const slack = new SlackReadAdapter(config);
-  const health = new SystemdHealthAdapter(hc);
-  const orchestrator = new AutoloopOrchestrator({ config, store, hc, hide, gh, slack, health });
-  return { config, store, hc, hide, gh, slack, health, orchestrator };
+  const herdr = new HerdrBridgeAdapter(config);
+  const health = new SystemdHealthAdapter(hc, undefined, herdr);
+  const orchestrator = new AutoloopOrchestrator({
+    config,
+    store,
+    hc,
+    hide,
+    gh,
+    slack,
+    health,
+    herdr,
+  });
+  return { config, store, hc, hide, gh, slack, herdr, health, orchestrator };
 }
 
 function getFlagValue(argv: string[], flag: string): string | undefined {
@@ -32,12 +46,30 @@ function getFlagValue(argv: string[], flag: string): string | undefined {
   return undefined;
 }
 
+function collectPositional(argv: string[], valuedFlags: string[], boolFlags: string[]): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (valuedFlags.includes(a)) {
+      i++;
+      continue;
+    }
+    if (boolFlags.includes(a)) {
+      continue;
+    }
+    out.push(a);
+  }
+  return out;
+}
+
 async function cmdDoctor(): Promise<number> {
   const ctx = buildContext();
   try {
     const hcPing = await ctx.hc.ping();
     const templates = await ctx.hc.listTemplates();
+    const hub = await getHubStatus(ctx.config, ctx.hc);
     const hideSnap = await ctx.hide.snapshot();
+    const ovisSnap = await ctx.herdr.snapshot();
     const healthChecks = [];
     for (const t of ctx.config.health.targets) {
       healthChecks.push(await ctx.health.probeTarget(t, ctx.config.health.disableGlobalSentinel));
@@ -47,7 +79,13 @@ async function cmdDoctor(): Promise<number> {
       workspaceRoot: ctx.config.workspaceRoot,
       dbPath: ctx.config.dbPath,
       hc: { reachable: hcPing.ok, version: hcPing.version, error: hcPing.error, templates },
+      hub,
       hide: hideSnap,
+      ovis: {
+        workspaceCount: ovisSnap.workspaces.length,
+        paneCount: ovisSnap.panes.length,
+        botChecks: ovisSnap.botChecks,
+      },
       healthProbes: healthChecks,
     };
     console.log(JSON.stringify(out, null, 2));
@@ -87,7 +125,7 @@ async function cmdServe(): Promise<number> {
       try {
         const summary = await ctx.orchestrator.tick();
         console.log(
-          `[tick] hc=${summary.hcReachable} hide=${summary.hide.running ? summary.hide.accessState : "down"} gh+=${summary.githubEnqueued} backlog+=${summary.backlogEnqueued} disp=${summary.dispatched} comp=${summary.completed} unhealthy=${summary.healthUnhealthy}`,
+          `[tick] hc=${summary.hcReachable} hub=${summary.hubRunning ? "up" : "down"} hide=${summary.hide.running ? summary.hide.accessState : "down"} gh+=${summary.githubEnqueued} backlog+=${summary.backlogEnqueued} disp=${summary.dispatched} comp=${summary.completed} unhealthy=${summary.healthUnhealthy}`,
         );
       } catch (err) {
         console.error(`[tick-error] ${String(err)}`);
@@ -124,6 +162,192 @@ async function cmdSetupHide(argv: string[]): Promise<number> {
   }
 }
 
+async function cmdSetupDoriterm(argv: string[]): Promise<number> {
+  const stateDir = "/home/jm/.local/state/doriface-host";
+  const runHost = async (args: string[]) => {
+    const proc = Bun.spawn(["/home/jm/.local/bin/doriface-host", ...args, "--state-dir", stateDir], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    return { exitCode, output: (stdout || stderr).trim() };
+  };
+
+  if (argv.includes("--enable-mcp")) {
+    await runHost(["mcp", "on"]);
+  }
+  const [devices, mcp] = await Promise.all([
+    runHost(["devices", "list"]),
+    runHost(["mcp", "status"]),
+  ]);
+  console.log(
+    JSON.stringify(
+      {
+        stateDir,
+        devices: devices.output,
+        mcp: mcp.output,
+        pairCommand: `doriface-host pair --state-dir ${stateDir}`,
+        appUrl: "https://app.doriterm.com",
+      },
+      null,
+      2,
+    ),
+  );
+  return 0;
+}
+
+async function cmdAsk(argv: string[]): Promise<number> {
+  const ctx = buildContext();
+  try {
+    const repo = getFlagValue(argv, "--repo") ?? null;
+    const cwd = getFlagValue(argv, "--cwd") ?? null;
+    const title = getFlagValue(argv, "--title");
+    const syncWait = argv.includes("--sync");
+    const noAi = argv.includes("--no-ai");
+    const pos = collectPositional(argv, ["--repo", "--cwd", "--title"], ["--sync", "--no-ai"]);
+    const goalText = pos.join(" ").trim();
+    if (!goalText) {
+      console.error('Usage: ask "<natural language task>" [--repo <owner/repo>] [--cwd <dir>] [--sync] [--no-ai]');
+      return 1;
+    }
+
+    const res = await submitNaturalGoal(ctx.config, ctx.store, goalText, {
+      title,
+      repo,
+      cwd,
+      source: "ask_cli",
+      skipAiPlanner: noAi,
+    });
+
+    if (syncWait) {
+      const deadline = Date.now() + 300_000;
+      while (Date.now() < deadline) {
+        await ctx.orchestrator.tick();
+        const cur = ctx.store.getWorkItem(res.parent.id);
+        if (cur && ["completed", "failed", "blocked", "cancelled"].includes(cur.state)) {
+          console.log(JSON.stringify({ parent: cur, steps: ctx.store.listChildren(res.parent.id) }, null, 2));
+          return cur.state === "completed" ? 0 : 1;
+        }
+        await new Promise((r) => setTimeout(r, 1500));
+      }
+    }
+
+    console.log(JSON.stringify(res, null, 2));
+    return 0;
+  } finally {
+    ctx.store.close();
+  }
+}
+
+async function cmdOvis(argv: string[]): Promise<number> {
+  const ctx = buildContext();
+  try {
+    const sub = argv[0] ?? "status";
+    if (sub === "status") {
+      const snap = await ctx.herdr.snapshot();
+      console.log(JSON.stringify(snap, null, 2));
+      return 0;
+    }
+    if (sub === "read") {
+      const paneId = argv[1];
+      if (!paneId) {
+        console.error("Usage: ovis read <paneId> [--lines 40]");
+        return 1;
+      }
+      const lines = Number.parseInt(getFlagValue(argv, "--lines") ?? "40", 10) || 40;
+      const out = await ctx.herdr.readPane(paneId, lines);
+      console.log(out.text);
+      return out.ok ? 0 : 1;
+    }
+    if (sub === "send") {
+      const paneId = argv[1];
+      const text = argv[2];
+      const confirm = argv.includes("--confirm");
+      const dryRun = argv.includes("--dry-run");
+      if (!paneId || !text) {
+        console.error('Usage: ovis send <paneId> "<text>" --confirm [--dry-run]');
+        return 1;
+      }
+      const res = await ctx.herdr.sendTextSafe(paneId, text, { confirm, dryRun });
+      ctx.store.audit("ovis.send", paneId, { confirm, dryRun, ok: res.ok, detail: res.detail });
+      console.log(JSON.stringify(res, null, 2));
+      return res.ok ? 0 : 1;
+    }
+    console.error("Usage: ovis status | read <paneId> | send <paneId> <text> --confirm");
+    return 1;
+  } finally {
+    ctx.store.close();
+  }
+}
+
+async function cmdHub(argv: string[]): Promise<number> {
+  const ctx = buildContext();
+  try {
+    const sub = argv[0] ?? "status";
+    if (sub === "status") {
+      console.log(JSON.stringify(await getHubStatus(ctx.config, ctx.hc), null, 2));
+      return 0;
+    }
+    if (sub === "ensure") {
+      const res = await ensureHubSession(ctx.config, ctx.hc, ctx.store);
+      console.log(JSON.stringify(res, null, 2));
+      return res.ensured ? 0 : 1;
+    }
+    if (sub === "read") {
+      const lines = Number.parseInt(getFlagValue(argv, "--lines") ?? "60", 10) || 60;
+      const res = await ctx.hc.read(ctx.config.hub.sessionName, lines);
+      console.log(res.text);
+      return res.ok ? 0 : 1;
+    }
+    if (sub === "send") {
+      const text = collectPositional(argv.slice(1), [], []).join(" ");
+      if (!text) {
+        console.error('Usage: hub send "<message>"');
+        return 1;
+      }
+      const ok = await ctx.hc.send(ctx.config.hub.sessionName, text);
+      console.log(JSON.stringify({ ok }));
+      return ok ? 0 : 1;
+    }
+    if (sub === "restart") {
+      await ctx.hc.kill(ctx.config.hub.sessionName);
+      await ctx.hc.remove(ctx.config.hub.sessionName);
+      const res = await ensureHubSession(ctx.config, ctx.hc, ctx.store);
+      console.log(JSON.stringify(res, null, 2));
+      return res.ensured ? 0 : 1;
+    }
+    console.error("Usage: hub status | ensure | read | send <text> | restart");
+    return 1;
+  } finally {
+    ctx.store.close();
+  }
+}
+
+function cmdKnowledge(argv: string[]): number {
+  const ctx = buildContext();
+  try {
+    const sub = argv[0] ?? "list";
+    if (sub === "search") {
+      const q = argv.slice(1).join(" ").trim();
+      console.log(JSON.stringify(ctx.store.searchKnowledge(q, 10), null, 2));
+      return 0;
+    }
+    if (sub === "rebuild") {
+      writeKnowledgeFiles(ctx.config, ctx.store);
+      console.log(JSON.stringify({ ok: true, count: ctx.store.listKnowledgeNotes(500).length }));
+      return 0;
+    }
+    console.log(JSON.stringify(ctx.store.listKnowledgeNotes(50), null, 2));
+    return 0;
+  } finally {
+    ctx.store.close();
+  }
+}
+
 async function cmdStatus(): Promise<number> {
   const ctx = buildContext();
   try {
@@ -143,6 +367,7 @@ async function cmdEnqueue(argv: string[]): Promise<number> {
     const repo = getFlagValue(argv, "--repo") ?? null;
     const cmd = getFlagValue(argv, "--command") ?? null;
     const cwd = getFlagValue(argv, "--cwd") ?? null;
+    const kind = getFlagValue(argv, "--kind") ?? "backlog_task";
     const priority = Number.parseInt(getFlagValue(argv, "--priority") ?? "75", 10) || 75;
 
     const safeName = title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 40) || "task";
@@ -150,7 +375,7 @@ async function cmdEnqueue(argv: string[]): Promise<number> {
     mkdirSync(ctx.config.backlog.folder.inboxDir, { recursive: true, mode: 0o700 });
     writeFileSync(
       file,
-      JSON.stringify({ title, description: body, repo, cwd, shellCommand: cmd, priority }, null, 2),
+      JSON.stringify({ title, description: body, kind, repo, cwd, shellCommand: cmd, priority }, null, 2),
       "utf-8",
     );
     console.log(JSON.stringify({ ok: true, inboxFile: file }));
@@ -210,6 +435,16 @@ async function main(): Promise<number> {
       return cmdDoctor();
     case "setup-hide":
       return cmdSetupHide(rest);
+    case "setup-doriterm":
+      return cmdSetupDoriterm(rest);
+    case "ask":
+      return cmdAsk(rest);
+    case "ovis":
+      return cmdOvis(rest);
+    case "hub":
+      return cmdHub(rest);
+    case "knowledge":
+      return cmdKnowledge(rest);
     case "status":
     case "report":
       return cmdStatus();
@@ -223,13 +458,18 @@ async function main(): Promise<number> {
           "autoloop-bridge CLI",
           "",
           "Commands:",
-          "  serve                   Run 24h orchestrator daemon loop",
-          "  tick [--force-github]   Execute one complete reconciliation + scan + dispatch tick",
-          "  doctor                  Check hc, Hide, and systemd/HTTP/socket health probes",
-          "  setup-hide [--request]  Check Hide connection state (and optionally request external access)",
-          "  status | report         Print & refresh latest status markdown/JSON",
-          "  enqueue --title <t> ... Drop a task file into backlog/inbox/",
-          "  gap list|add ...        Inspect or append Option-1->Option-2 gaps in SQLite & IMPROVEMENTS.md",
+          "  serve                        Run 24h orchestrator daemon loop",
+          "  tick [--force-github]        Execute one complete reconciliation + scan + dispatch tick",
+          "  doctor                       Check hc, hub, Hide, Ovis panes, and health probes",
+          "  ask \"<goal>\" [--sync]        Decompose natural-language goal, execute, synthesize report & knowledge",
+          "  hub status|ensure|read|send  Manage persistent autoloop-hub entry point in Doriterm (hc)",
+          "  ovis status|read|send        Bridge to existing Ovis (herdr) workspaces & bots safely",
+          "  knowledge list|search|rebuild  Query distilled knowledge cards from RAW runs",
+          "  setup-hide [--request]       Check Hide connection state / request access",
+          "  setup-doriterm [--enable-mcp]  Inspect Doriterm device pairing & MCP state",
+          "  status | report              Print & refresh latest status markdown/JSON",
+          "  enqueue --title <t> ...      Drop a task file into backlog/inbox/",
+          "  gap list|add ...             Inspect or append Option-1->Option-2 gaps",
         ].join("\n"),
       );
       return cmd ? 1 : 0;

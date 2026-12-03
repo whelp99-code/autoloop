@@ -3,6 +3,7 @@ import { basename, extname, join } from "node:path";
 import type { SlackReadAdapter } from "../adapters/slack.ts";
 import type { AutoloopStore } from "../store.ts";
 import type { AutoloopConfig } from "../types.ts";
+import { submitNaturalGoal } from "./goal.ts";
 
 export interface BacklogScanResult {
   folderPicked: number;
@@ -112,6 +113,22 @@ export async function runBacklogScan(
         const digest = hasher.digest("hex").slice(0, 12);
 
         renameSync(srcPath, dstPath);
+
+        if (parsed.kind === "goal" || fileName.toLowerCase().startsWith("goal-")) {
+          await submitNaturalGoal(config, store, parsed.description, {
+            title: parsed.title,
+            repo: parsed.repo,
+            cwd: parsed.cwd,
+            source: "folder_inbox",
+            priority: parsed.priority,
+            inboxPath: dstPath,
+            doneDir,
+            blockedDir,
+            now,
+          });
+          folderPicked++;
+          continue;
+        }
 
         const enq = store.enqueueWorkItem(
           {

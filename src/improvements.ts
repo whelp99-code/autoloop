@@ -124,6 +124,21 @@ export const SEEDED_OPTION1_GAPS: UpsertGapInput[] = [
       "Support headless/offline service registration in the core daemon without requiring an open browser tab.",
     status: "open",
   },
+  {
+    gapKey: "ovis-herdr-legacy-bot-pane-coupling",
+    category: "bridge",
+    severity: "medium",
+    title: "Ovis (`herdr-web-ui` / `herdr` 0.9.5) bot guards are hardcoded to legacy `herdr` pane IDs",
+    symptom:
+      "Dori (`wW:p1`), Omonyang (`wR:p2`), Dinobot (`wG:p1`), Gajaegun (`w2:p1`), and Superdori (`w11:p1`) cannot be moved directly to Doriterm (`hc`) without breaking `bot-runtime-guard` / `omonyang-recovery` / `dori-*` timers.",
+    rootCause:
+      "Existing bot watchdogs call `herdr pane list` / `herdr pane process-info` by pane ID rather than talking to a unified core daemon.",
+    option1Workaround:
+      "`HerdrBridgeAdapter` bridges Ovis bot panes read-only into Track 3 health and offers explicit `--confirm` forwarding from Doriterm `autoloop-hub` while keeping legacy bots running safely in `herdr`.",
+    option2Requirement:
+      "Migrate legacy bot supervisors onto unified `herdr-core` session identities instead of UI pane coordinates.",
+    status: "mitigated",
+  },
 ];
 
 export function seedInitialGaps(store: AutoloopStore, now = Date.now()): void {

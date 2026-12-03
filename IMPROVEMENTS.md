@@ -2,12 +2,12 @@
 
 이 문서는 **1번 방식(Hide + Doriterm/`hc` 병렬 브릿지)**을 24시간 실제로 운영하면서 발견·누적되는 불편점, 구조적 한계, 우회 방식, 그리고 **2번 방식(두 앱 통합 신규 앱)** 개발 시 반드시 해결해야 할 요구사항을 자동 동기화합니다.
 
-- 마지막 동기화(KST): `2026-12-03 21:28:40 KST`
-- 총 등록 항목: **8건** (SQLite `improvement_gaps` 테이블과 자동 동기화)
+- 마지막 동기화(KST): `2026-12-03 22:33:54 KST`
+- 총 등록 항목: **9건** (SQLite `improvement_gaps` 테이블과 자동 동기화)
 
 | ID | 상태 | 심각도 | 분류 | 제목 | 발생 횟수 |
 | --- | --- | --- | --- | --- | ---: |
-| `GAP-001` | `mitigated` | `high` | `hide` | Hide headless external access requires manual UI approval (`Settings > External tools`) | 4 |
+| `GAP-001` | `mitigated` | `high` | `hide` | Hide headless external access requires manual UI approval (`Settings > External tools`) | 109 |
 | `GAP-002` | `mitigated` | `high` | `hide` | Hide CLI rejects non-registered orchestration folders (`checkout_not_registered`) | 1 |
 | `GAP-003` | `mitigated` | `high` | `hooks` | Split Hide state (`~/.hide` vs `hide-trial/home/.hide`) and global `~/.claude`/`~/.codex` hook injection | 1 |
 | `GAP-004` | `open` | `medium` | `bridge` | Three separate PTY supervisors (`herdr`, `herdr-core`/`hc`, `hide-holder`) coexist | 1 |
@@ -15,11 +15,12 @@
 | `GAP-006` | `verified` | `medium` | `hide` | Hide daemon defaults to 600s idle exit and `Restart=on-failure` | 1 |
 | `GAP-007` | `mitigated` | `low` | `hide` | Inconsistent `--json` flag support across Hide subcommands | 1 |
 | `GAP-008` | `open` | `high` | `hide` | `hide access request` fails (`hide_unavailable`) when `clients 0` even if `hided` is running | 1 |
+| `GAP-009` | `mitigated` | `medium` | `bridge` | Ovis (`herdr-web-ui` / `herdr` 0.9.5) bot guards are hardcoded to legacy `herdr` pane IDs | 1 |
 
 ---
 
 ## GAP-001: Hide headless external access requires manual UI approval (`Settings > External tools`)
-- **Key**: `hide-external-access-ui-gate` · **Category**: `hide` · **Severity**: `high` · **Status**: `mitigated` · **Occurrences**: 4
+- **Key**: `hide-external-access-ui-gate` · **Category**: `hide` · **Severity**: `high` · **Status**: `mitigated` · **Occurrences**: 109
 - **Observed Symptom**: Current Hide external access state: not_connected (Run hide access request --name <name> first)
 - **Root Cause**: Hide requires interactive operator approval in Settings > External tools before allowing `act` commands from outside panes.
 - **Option 1 Workaround (현재 적용)**: Workers execute autonomously via `hc` (`herdr-core`); Hide dispatch automatically enables once `accessState === connected_act`.
@@ -73,3 +74,10 @@
 - **Root Cause**: External access handshake expects an active attached UI client (`clients > 0`) rather than queueing offline requests in `hided` state.
 - **Option 1 Workaround (현재 적용)**: `autoloop-bridge` operates autonomously on `hc` (`herdr-core`) 24/7 regardless of connected browser clients and re-runs `setup-hide --request` only when the operator opens Hide UI.
 - **Option 2 Requirement (신규 통합 앱 필수 반영)**: Support headless/offline service registration in the core daemon without requiring an open browser tab.
+
+## GAP-009: Ovis (`herdr-web-ui` / `herdr` 0.9.5) bot guards are hardcoded to legacy `herdr` pane IDs
+- **Key**: `ovis-herdr-legacy-bot-pane-coupling` · **Category**: `bridge` · **Severity**: `medium` · **Status**: `mitigated` · **Occurrences**: 1
+- **Observed Symptom**: Dori (`wW:p1`), Omonyang (`wR:p2`), Dinobot (`wG:p1`), Gajaegun (`w2:p1`), and Superdori (`w11:p1`) cannot be moved directly to Doriterm (`hc`) without breaking `bot-runtime-guard` / `omonyang-recovery` / `dori-*` timers.
+- **Root Cause**: Existing bot watchdogs call `herdr pane list` / `herdr pane process-info` by pane ID rather than talking to a unified core daemon.
+- **Option 1 Workaround (현재 적용)**: `HerdrBridgeAdapter` bridges Ovis bot panes read-only into Track 3 health and offers explicit `--confirm` forwarding from Doriterm `autoloop-hub` while keeping legacy bots running safely in `herdr`.
+- **Option 2 Requirement (신규 통합 앱 필수 반영)**: Migrate legacy bot supervisors onto unified `herdr-core` session identities instead of UI pane coordinates.

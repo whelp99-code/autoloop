@@ -2,14 +2,18 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { basename, join } from "node:path";
 import type { GhAdapter } from "./adapters/gh.ts";
 import type { HcAdapter } from "./adapters/hc.ts";
+import type { HerdrBridgeAdapter } from "./adapters/herdr.ts";
 import type { HideAdapter } from "./adapters/hide.ts";
 import type { SlackReadAdapter } from "./adapters/slack.ts";
 import type { SystemdHealthAdapter } from "./adapters/systemd.ts";
+import { ensureHubSession } from "./hub.ts";
 import { recordBridgeRuntimeGaps, seedInitialGaps, writeImprovementsFile } from "./improvements.ts";
+import { appendRawRecord, distillKnowledgeFromItem, maybeSyncKnowledgeToHideMemory } from "./knowledge.ts";
 import { writeStatusReport } from "./report.ts";
 import type { AutoloopStore } from "./store.ts";
 import { runBacklogScan } from "./tracks/backlog.ts";
 import { findRepoConfig, runGitHubScan } from "./tracks/github.ts";
+import { synthesizeCompletedGoals } from "./tracks/goal.ts";
 import { runHealthSweep } from "./tracks/health.ts";
 import type { AutoloopConfig, ExecutionBackend, TickSummary, WorkItem } from "./types.ts";
 
@@ -21,6 +25,7 @@ export interface OrchestratorDeps {
   gh: GhAdapter;
   slack: SlackReadAdapter;
   health: SystemdHealthAdapter;
+  herdr?: HerdrBridgeAdapter;
 }
 
 export class AutoloopOrchestrator {
@@ -33,7 +38,7 @@ export class AutoloopOrchestrator {
   }> {
     const repoCfg = findRepoConfig(this.deps.config, item.repo);
     const localRepo = repoCfg?.localPath;
-    if (item.track === "github" && localRepo && existsSync(join(localRepo, ".git"))) {
+    if ((item.track === "github" || item.track === "goal") && localRepo && existsSync(join(localRepo, ".git"))) {
       const worktreePath = join(this.deps.config.stateDir, "worktrees", item.id);
       if (existsSync(join(worktreePath, ".git")) || existsSync(worktreePath)) {
         return { cwd: worktreePath, worktreePath, branchName: item.branchName };
@@ -125,7 +130,7 @@ export class AutoloopOrchestrator {
     return destPath;
   }
 
-  async reconcileActiveRuns(now = Date.now()): Promise<{
+  async reconcileActiveRuns(now = Date.now(), hideConnectedAct = false): Promise<{
     reconciled: number;
     completed: number;
     failed: number;
@@ -254,10 +259,43 @@ export class AutoloopOrchestrator {
             this.moveBacklogFile(item, "blockedDir");
             failed++;
           }
+
+          if (item.kind !== "goal") {
+            const raw = appendRawRecord(
+              this.deps.config,
+              this.deps.store,
+              {
+                itemId: item.id,
+                runId: run.runId,
+                track: item.track,
+                eventKind: `run.${outcome}`,
+                payload: {
+                  summary,
+                  evidencePath,
+                  excerpt: excerpt.slice(-600),
+                },
+              },
+              now,
+            );
+            const note = distillKnowledgeFromItem(
+              this.deps.config,
+              this.deps.store,
+              item,
+              {
+                outcome,
+                summary,
+                detailsText: excerpt,
+                rawFilePath: raw.filePath,
+              },
+              now,
+            );
+            await maybeSyncKnowledgeToHideMemory(this.deps.config, this.deps.hide, hideConnectedAct, note);
+          }
         }
       }
     }
 
+    await synthesizeCompletedGoals(this.deps.config, this.deps.store, this.deps.hide, hideConnectedAct, now);
     return { reconciled, completed, failed, blocked };
   }
 
@@ -458,11 +496,12 @@ export class AutoloopOrchestrator {
 
     // 1. Requeue stale expired leases + reconcile running hc workers
     this.deps.store.requeueExpiredLeases(startedAt);
-    const rec = await this.reconcileActiveRuns(startedAt);
+    const hideSnapshotPre = await this.deps.hide.snapshot();
+    const rec = await this.reconcileActiveRuns(startedAt, hideSnapshotPre.accessState === "connected_act");
 
-    // 2. Check hc + Hide bridge connectivity
+    // 2. Check hc + Hide bridge connectivity + persistent autoloop-hub
     const hcPing = await this.deps.hc.ping();
-    const hideSnapshot = await this.deps.hide.snapshot();
+    const hideSnapshot = hideSnapshotPre;
     if (
       this.deps.config.hide.autoRequestAccess &&
       hideSnapshot.running &&
@@ -471,6 +510,14 @@ export class AutoloopOrchestrator {
       await this.deps.hide.requestAccess(this.deps.config.hide.accessToolName);
     }
     recordBridgeRuntimeGaps(this.deps.store, hideSnapshot, hcPing.ok, startedAt);
+
+    let hubRunning = false;
+    let hubAddress: string | null = null;
+    if (this.deps.config.hub.enabled && this.deps.config.hub.autoEnsure && hcPing.ok) {
+      const hubRes = await ensureHubSession(this.deps.config, this.deps.hc, this.deps.store, startedAt);
+      hubRunning = hubRes.ensured;
+      hubAddress = hubRes.address;
+    }
 
     // 3. Track 3: Health sweep & bounded auto-recovery
     const healthRes = await runHealthSweep(this.deps.config, this.deps.store, this.deps.health, startedAt);
@@ -492,7 +539,7 @@ export class AutoloopOrchestrator {
 
     // Reconcile once more after short settle if dryDispatch or ultra-fast tasks finished immediately
     await new Promise((r) => setTimeout(r, 250));
-    const recAfter = await this.reconcileActiveRuns(Date.now());
+    const recAfter = await this.reconcileActiveRuns(Date.now(), hideSnapshot.accessState === "connected_act");
 
     // 7. Sync IMPROVEMENTS.md & operational status digest
     writeImprovementsFile(this.deps.store, this.deps.config.workspaceRoot);
@@ -503,6 +550,8 @@ export class AutoloopOrchestrator {
       finishedAt,
       hide: hideSnapshot,
       hcReachable: hcPing.ok,
+      hubRunning,
+      hubAddress,
       healthProbed: healthRes.probed,
       healthUnhealthy: healthRes.unhealthy,
       healthRecoveries: healthRes.recoveriesAttempted,

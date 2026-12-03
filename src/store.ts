@@ -8,6 +8,7 @@ import type {
   GapStatus,
   HealthTargetState,
   ImprovementGap,
+  KnowledgeNote,
   NewWorkItemInput,
   TrackType,
   WorkItem,
@@ -159,7 +160,50 @@ export class AutoloopStore {
         detail_json TEXT NOT NULL DEFAULT '{}',
         created_at INTEGER NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS raw_records (
+        id TEXT PRIMARY KEY,
+        item_id TEXT NOT NULL,
+        run_id TEXT,
+        track TEXT NOT NULL,
+        event_kind TEXT NOT NULL,
+        payload_json TEXT NOT NULL DEFAULT '{}',
+        raw_file_path TEXT,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_raw_records_item
+        ON raw_records (item_id, created_at ASC);
+
+      CREATE TABLE IF NOT EXISTS knowledge_notes (
+        id TEXT PRIMARY KEY,
+        topic_key TEXT NOT NULL UNIQUE,
+        title TEXT NOT NULL,
+        repo TEXT,
+        summary TEXT NOT NULL,
+        content_md TEXT NOT NULL,
+        source_item_ids_json TEXT NOT NULL DEFAULT '[]',
+        raw_paths_json TEXT NOT NULL DEFAULT '[]',
+        hits INTEGER NOT NULL DEFAULT 1,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_fts
+        USING fts5(topic_key, title, summary, content_md);
     `);
+
+    const cols = this.db.query("PRAGMA table_info(work_items)").all() as Array<{ name: string }>;
+    const colNames = new Set(cols.map((c) => c.name));
+    if (!colNames.has("parent_item_id")) {
+      this.db.run("ALTER TABLE work_items ADD COLUMN parent_item_id TEXT");
+    }
+    if (!colNames.has("depends_on_json")) {
+      this.db.run("ALTER TABLE work_items ADD COLUMN depends_on_json TEXT NOT NULL DEFAULT '[]'");
+    }
+    if (!colNames.has("step_index")) {
+      this.db.run("ALTER TABLE work_items ADD COLUMN step_index INTEGER NOT NULL DEFAULT 0");
+    }
   }
 
   private mapWorkItem(row: Record<string, unknown>): WorkItem {
@@ -178,6 +222,9 @@ export class AutoloopStore {
       priority: Number(row.priority),
       state: row.state as WorkItemState,
       executionBackend: (row.execution_backend as ExecutionBackend | null) ?? null,
+      parentItemId: (row.parent_item_id as string | null) ?? null,
+      dependsOn: JSON.parse(String(row.depends_on_json || "[]")) as string[],
+      stepIndex: Number(row.step_index ?? 0),
       leaseOwner: (row.lease_owner as string | null) ?? null,
       leaseExpiresAt: row.lease_expires_at != null ? Number(row.lease_expires_at) : null,
       attempts: Number(row.attempts),
@@ -203,12 +250,14 @@ export class AutoloopStore {
     }
 
     const id = `wl_${crypto.randomUUID().slice(0, 12)}`;
+    const initialState: WorkItemState = input.initialState ?? "queued";
     this.db.run(
       `INSERT INTO work_items (
         id, dedupe_key, track, kind, source, repo, target_ref, head_sha,
         title, description, payload_json, priority, state, attempts, max_attempts,
+        parent_item_id, depends_on_json, step_index,
         created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`,
       [
         id,
         input.dedupeKey,
@@ -222,7 +271,11 @@ export class AutoloopStore {
         input.description,
         JSON.stringify(input.payload ?? {}),
         input.priority ?? 50,
+        initialState,
         input.maxAttempts ?? 3,
+        input.parentItemId ?? null,
+        JSON.stringify(input.dependsOn ?? []),
+        input.stepIndex ?? 0,
         now,
         now,
       ],
@@ -303,31 +356,67 @@ export class AutoloopStore {
 
   acquireNextQueuedItem(leaseOwner: string, leaseSeconds: number, now = Date.now()): WorkItem | null {
     return this.db.transaction(() => {
-      const candidate = this.db
+      const candidates = this.db
         .query(
           `SELECT * FROM work_items
            WHERE state = 'queued' AND (next_retry_at IS NULL OR next_retry_at <= ?)
-           ORDER BY priority DESC, created_at ASC
-           LIMIT 1`,
+           ORDER BY priority DESC, step_index ASC, created_at ASC
+           LIMIT 25`,
         )
-        .get(now) as Record<string, unknown> | null;
+        .all(now) as Record<string, unknown>[];
 
-      if (!candidate) return null;
+      for (const candidate of candidates) {
+        const deps = JSON.parse(String(candidate.depends_on_json || "[]")) as string[];
+        let depsReady = true;
+        let blockedBy: string | null = null;
 
-      const id = String(candidate.id);
-      const expiresAt = now + leaseSeconds * 1000;
-      const res = this.db.run(
-        `UPDATE work_items
-         SET state = 'leased', lease_owner = ?, lease_expires_at = ?,
-             attempts = attempts + 1, updated_at = ?
-         WHERE id = ? AND state = 'queued'`,
-        [leaseOwner, expiresAt, now, id],
-      );
-      if (res.changes === 0) return null;
-      const updated = this.db
-        .query("SELECT * FROM work_items WHERE id = ?")
-        .get(id) as Record<string, unknown>;
-      return this.mapWorkItem(updated);
+        for (const depId of deps) {
+          const dep = this.db
+            .query("SELECT state FROM work_items WHERE id = ?")
+            .get(depId) as { state: WorkItemState } | null;
+          if (!dep) {
+            depsReady = false;
+            blockedBy = `missing dependency ${depId}`;
+            break;
+          }
+          if (dep.state === "failed" || dep.state === "blocked" || dep.state === "cancelled") {
+            depsReady = false;
+            blockedBy = `dependency ${depId} ${dep.state}`;
+            break;
+          }
+          if (dep.state !== "completed") {
+            depsReady = false;
+            break;
+          }
+        }
+
+        const id = String(candidate.id);
+        if (blockedBy) {
+          this.db.run(
+            `UPDATE work_items SET state = 'blocked', result_summary = ?, updated_at = ? WHERE id = ? AND state = 'queued'`,
+            [`Blocked: ${blockedBy}`, now, id],
+          );
+          this.audit("work_item.blocked", id, { reason: blockedBy }, now);
+          continue;
+        }
+        if (!depsReady) continue;
+
+        const expiresAt = now + leaseSeconds * 1000;
+        const res = this.db.run(
+          `UPDATE work_items
+           SET state = 'leased', lease_owner = ?, lease_expires_at = ?,
+               attempts = attempts + 1, updated_at = ?
+           WHERE id = ? AND state = 'queued'`,
+          [leaseOwner, expiresAt, now, id],
+        );
+        if (res.changes === 0) continue;
+        const updated = this.db
+          .query("SELECT * FROM work_items WHERE id = ?")
+          .get(id) as Record<string, unknown>;
+        return this.mapWorkItem(updated);
+      }
+
+      return null;
     })();
   }
 
@@ -659,6 +748,212 @@ export class AutoloopStore {
       `INSERT INTO audit_log (event_type, ref_id, detail_json, created_at) VALUES (?, ?, ?, ?)`,
       [eventType, refId, JSON.stringify(detail), now],
     );
+  }
+
+  listChildren(parentItemId: string): WorkItem[] {
+    const rows = this.db
+      .query("SELECT * FROM work_items WHERE parent_item_id = ? ORDER BY step_index ASC, created_at ASC")
+      .all(parentItemId) as Record<string, unknown>[];
+    return rows.map((r) => this.mapWorkItem(r));
+  }
+
+  listWaitingGoalParents(): WorkItem[] {
+    const rows = this.db
+      .query("SELECT * FROM work_items WHERE track = 'goal' AND kind = 'goal' AND state = 'verifying' ORDER BY created_at ASC")
+      .all() as Record<string, unknown>[];
+    return rows.map((r) => this.mapWorkItem(r));
+  }
+
+  insertRawRecord(record: {
+    itemId: string;
+    runId?: string | null;
+    track: TrackType;
+    eventKind: string;
+    payload: Record<string, unknown>;
+    rawFilePath?: string | null;
+    createdAt?: number;
+  }): string {
+    const id = `raw_${crypto.randomUUID().slice(0, 12)}`;
+    const now = record.createdAt ?? Date.now();
+    this.db.run(
+      `INSERT INTO raw_records (id, item_id, run_id, track, event_kind, payload_json, raw_file_path, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        id,
+        record.itemId,
+        record.runId ?? null,
+        record.track,
+        record.eventKind,
+        JSON.stringify(record.payload),
+        record.rawFilePath ?? null,
+        now,
+      ],
+    );
+    return id;
+  }
+
+  listRawRecords(itemId: string): Array<{
+    id: string;
+    itemId: string;
+    runId: string | null;
+    track: TrackType;
+    eventKind: string;
+    payload: Record<string, unknown>;
+    rawFilePath: string | null;
+    createdAt: number;
+  }> {
+    const rows = this.db
+      .query("SELECT * FROM raw_records WHERE item_id = ? ORDER BY created_at ASC")
+      .all(itemId) as Record<string, unknown>[];
+    return rows.map((r) => ({
+      id: String(r.id),
+      itemId: String(r.item_id),
+      runId: (r.run_id as string | null) ?? null,
+      track: r.track as TrackType,
+      eventKind: String(r.event_kind),
+      payload: JSON.parse(String(r.payload_json || "{}")) as Record<string, unknown>,
+      rawFilePath: (r.raw_file_path as string | null) ?? null,
+      createdAt: Number(r.created_at),
+    }));
+  }
+
+  upsertKnowledgeNote(input: {
+    topicKey: string;
+    title: string;
+    repo?: string | null;
+    summary: string;
+    contentMd: string;
+    sourceItemId?: string | null;
+    rawPath?: string | null;
+  }, now = Date.now()): KnowledgeNote {
+    const existing = this.db
+      .query("SELECT * FROM knowledge_notes WHERE topic_key = ?")
+      .get(input.topicKey) as Record<string, unknown> | null;
+
+    if (existing) {
+      const prevItems = JSON.parse(String(existing.source_item_ids_json || "[]")) as string[];
+      const prevRaw = JSON.parse(String(existing.raw_paths_json || "[]")) as string[];
+      if (input.sourceItemId && !prevItems.includes(input.sourceItemId)) prevItems.push(input.sourceItemId);
+      if (input.rawPath && !prevRaw.includes(input.rawPath)) prevRaw.push(input.rawPath);
+
+      this.db.run(
+        `UPDATE knowledge_notes SET
+          title = ?, repo = COALESCE(?, repo), summary = ?, content_md = ?,
+          source_item_ids_json = ?, raw_paths_json = ?, hits = hits + 1, updated_at = ?
+         WHERE topic_key = ?`,
+        [
+          input.title,
+          input.repo ?? null,
+          input.summary,
+          input.contentMd,
+          JSON.stringify(prevItems),
+          JSON.stringify(prevRaw),
+          now,
+          input.topicKey,
+        ],
+      );
+      this.db.run("DELETE FROM knowledge_fts WHERE topic_key = ?", [input.topicKey]);
+      this.db.run(
+        "INSERT INTO knowledge_fts (topic_key, title, summary, content_md) VALUES (?, ?, ?, ?)",
+        [input.topicKey, input.title, input.summary, input.contentMd],
+      );
+      return this.getKnowledgeNote(input.topicKey)!;
+    }
+
+    const id = `kn_${crypto.randomUUID().slice(0, 12)}`;
+    const items = input.sourceItemId ? [input.sourceItemId] : [];
+    const raws = input.rawPath ? [input.rawPath] : [];
+    this.db.run(
+      `INSERT INTO knowledge_notes (
+        id, topic_key, title, repo, summary, content_md,
+        source_item_ids_json, raw_paths_json, hits, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+      [
+        id,
+        input.topicKey,
+        input.title,
+        input.repo ?? null,
+        input.summary,
+        input.contentMd,
+        JSON.stringify(items),
+        JSON.stringify(raws),
+        now,
+        now,
+      ],
+    );
+    this.db.run(
+      "INSERT INTO knowledge_fts (topic_key, title, summary, content_md) VALUES (?, ?, ?, ?)",
+      [input.topicKey, input.title, input.summary, input.contentMd],
+    );
+    return this.getKnowledgeNote(input.topicKey)!;
+  }
+
+  getKnowledgeNote(topicKey: string): KnowledgeNote | null {
+    const r = this.db
+      .query("SELECT * FROM knowledge_notes WHERE topic_key = ?")
+      .get(topicKey) as Record<string, unknown> | null;
+    if (!r) return null;
+    return this.mapKnowledgeNote(r);
+  }
+
+  listKnowledgeNotes(limit = 50): KnowledgeNote[] {
+    const rows = this.db
+      .query("SELECT * FROM knowledge_notes ORDER BY updated_at DESC LIMIT ?")
+      .all(limit) as Record<string, unknown>[];
+    return rows.map((r) => this.mapKnowledgeNote(r));
+  }
+
+  searchKnowledge(query: string, limit = 5): KnowledgeNote[] {
+    const terms = query
+      .toLowerCase()
+      .split(/[\s,.;:/\\()[\]{}"'`]+/)
+      .filter((t) => t.length >= 2)
+      .slice(0, 6);
+    if (terms.length === 0) return this.listKnowledgeNotes(limit);
+
+    // Safe FTS5 OR query
+    const ftsQuery = terms.map((t) => `"${t.replace(/"/g, "")}"`).join(" OR ");
+    try {
+      const ftsRows = this.db
+        .query(
+          `SELECT kn.* FROM knowledge_fts f
+           JOIN knowledge_notes kn ON kn.topic_key = f.topic_key
+           WHERE knowledge_fts MATCH ?
+           LIMIT ?`,
+        )
+        .all(ftsQuery, limit) as Record<string, unknown>[];
+      if (ftsRows.length > 0) {
+        return ftsRows.map((r) => this.mapKnowledgeNote(r));
+      }
+    } catch {
+      // Fallback to substring search cleanly
+    }
+
+    const pattern = `%${terms[0]}%`;
+    const rows = this.db
+      .query(
+        `SELECT * FROM knowledge_notes
+         WHERE lower(title) LIKE ? OR lower(summary) LIKE ? OR lower(content_md) LIKE ?
+         ORDER BY updated_at DESC LIMIT ?`,
+      )
+      .all(pattern, pattern, pattern, limit) as Record<string, unknown>[];
+    return rows.map((r) => this.mapKnowledgeNote(r));
+  }
+
+  private mapKnowledgeNote(r: Record<string, unknown>): KnowledgeNote {
+    return {
+      id: String(r.id),
+      topicKey: String(r.topic_key),
+      title: String(r.title),
+      repo: (r.repo as string | null) ?? null,
+      summary: String(r.summary),
+      contentMd: String(r.content_md),
+      sourceItemIds: JSON.parse(String(r.source_item_ids_json || "[]")) as string[],
+      rawPaths: JSON.parse(String(r.raw_paths_json || "[]")) as string[],
+      hits: Number(r.hits),
+      createdAt: Number(r.created_at),
+      updatedAt: Number(r.updated_at),
+    };
   }
 
   countsByTrackAndState(): Record<string, number> {
