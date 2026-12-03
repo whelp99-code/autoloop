@@ -109,6 +109,7 @@ async function execClaudeWorker(
       "acceptEdits",
       "--allowedTools",
       allowedTools,
+      "--",
       prompt,
     ],
     {
