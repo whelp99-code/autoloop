@@ -46,7 +46,7 @@
       },
       {
         "id": "omonyang",
-        "paneId": "wR:p2",
+        "paneId": "w14:p2",
         "expectedCmd": "오모냥",
         "cwd": "/home/jm/.omo/omonyang"
       },
@@ -285,7 +285,7 @@
       {
         "id": "ovis-omonyang",
         "kind": "ovis_pane",
-        "paneId": "wR:p2",
+        "paneId": "w14:p2",
         "expectedCmd": "오모냥",
         "owner": "legacy-bot",
         "autoRestart": false,
