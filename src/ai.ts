@@ -104,11 +104,25 @@ export async function runAiCliPrompt(
 
   const normExit = timedOut ? 124 : exitCode;
   const trimmedStderr = timedOut ? `${stderr}\n[timeout after ${timeoutMs}ms]`.trim() : stderr.trim();
+  let cleanStdout = stdout.trim();
+  if (isOmoBalanceWrapper(plannerBin) && cleanStdout.startsWith("⚡ [OMO Balance")) {
+    const lines = cleanStdout.split(/\r?\n/);
+    let bodyStart = 0;
+    for (let i = 0; i < lines.length; i++) {
+      const t = lines[i].trim();
+      if (t === "" || t.startsWith("⚡ [") || t.startsWith("├─") || t.startsWith("└─")) {
+        bodyStart = i + 1;
+      } else {
+        break;
+      }
+    }
+    cleanStdout = lines.slice(bodyStart).join("\n").trim();
+  }
   return {
     exitCode: normExit,
-    stdout: stdout.slice(-12000),
+    stdout: cleanStdout.slice(-12000),
     stderr: trimmedStderr.slice(-4000),
     ok: !timedOut && normExit === 0,
-    output: (stdout.trim() || trimmedStderr).trim(),
+    output: (cleanStdout || trimmedStderr).trim(),
   };
 }

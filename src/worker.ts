@@ -1,6 +1,7 @@
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { HcAdapter } from "./adapters/hc.ts";
+import { redactHideSecrets } from "./adapters/hide.ts";
 import { runAiCliPrompt } from "./ai.ts";
 import { loadConfig } from "./config.ts";
 import { appendRawRecord, buildKnowledgeContextSnippet } from "./knowledge.ts";
@@ -74,6 +75,25 @@ async function execShell(
   };
 }
 
+function sanitizeWorkerOutput(text: string): string {
+  return redactHideSecrets(text)
+    .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, "<REDACTED_PRIVATE_KEY>")
+    .replace(/((?:api[_-]?key|secret|private[_-]?key|token|password)\s*[:=]\s*["']?)[^\s"'\n]+(["']?)/gi, "$1<REDACTED>$2");
+}
+
+function readReceiptFindingsExcerpt(path: string | null, maxChars = 2500): string {
+  if (!path || !existsSync(path)) return "";
+  try {
+    const raw = readFileSync(path, "utf-8");
+    const marker = "## AI Step Execution Output";
+    const idx = raw.indexOf(marker);
+    const slice = idx >= 0 ? raw.slice(idx) : raw;
+    return slice.trim().slice(0, maxChars);
+  } catch {
+    return "";
+  }
+}
+
 async function runWorker(): Promise<number> {
   const args = parseArgs(process.argv.slice(2));
   const config = loadConfig();
@@ -130,16 +150,24 @@ async function runWorker(): Promise<number> {
         const depNotes = item.dependsOn
           .map((id) => store.getWorkItem(id))
           .filter((d): d is NonNullable<typeof d> => d !== null)
-          .map((d) => `- Dependency ${d.stepIndex} (${d.title}): [${d.state}] ${d.resultSummary ?? ""}`);
+          .map((d) => {
+            const excerpt = readReceiptFindingsExcerpt(d.evidencePath, 2400);
+            return [
+              `- Dependency ${d.stepIndex} (${d.title}): [${d.state}] ${d.resultSummary ?? ""}`,
+              excerpt ? `  Findings from ${d.evidencePath}:\n${excerpt}` : "",
+            ]
+              .filter(Boolean)
+              .join("\n");
+          });
         const kbSnippet = buildKnowledgeContextSnippet(store, `${item.title} ${item.description}`, 3);
         const prompt = [
           `You are executing autonomous sub-task #${item.stepIndex} (${String(item.payload.role ?? "worker")}) inside ${cwd}.`,
           `Parent goal: ${String(item.payload.goalText ?? item.description)}`,
-          depNotes.length > 0 ? `Completed prerequisite results:\n${depNotes.join("\n")}` : "",
+          depNotes.length > 0 ? `Completed prerequisite results:\n${depNotes.join("\n\n")}` : "",
           kbSnippet,
-          "Safety policy: Never force-push, auto-merge PRs, restart unrelated bots, or post to Slack.",
+          "Safety policy: Never force-push, auto-merge PRs, restart unrelated bots, post to Slack, or read/print plaintext secrets/private keys.",
           `Sub-task instructions:\n${String(item.payload.prompt ?? item.description)}`,
-          "Respond with concrete findings, exact file paths/commands verified, and a 1-line summary at the end.",
+          "Respond cleanly with concrete verified facts, exact numbers/commands observed, and a concise 1-line summary at the end.",
         ]
           .filter(Boolean)
           .join("\n\n");
@@ -148,24 +176,26 @@ async function runWorker(): Promise<number> {
           allowTools: true,
           timeoutMs: 240_000,
         });
+        const cleanOut = sanitizeWorkerOutput(aiRes.stdout);
+        const cleanErr = sanitizeWorkerOutput(aiRes.stderr);
         details.aiExitCode = aiRes.exitCode;
         sections.push(
           "## AI Step Execution Output",
           `- Exit code: \`${aiRes.exitCode}\``,
           "```",
-          `${aiRes.stdout}\n${aiRes.stderr}`.trim() || "(no output)",
+          (aiRes.exitCode === 0 ? cleanOut : `${cleanOut}\n${cleanErr}`.trim()) || "(no output)",
           "```",
           "",
         );
         if (existsSync(join(cwd, ".git"))) {
-          const diff = await execShell("git diff --stat && git status --short", cwd, 10_000);
-          sections.push("## Git Worktree Changes", "```", diff.stdout.trim() || "(clean)", "```", "");
+          const diff = await execShell("git status --short | head -n 25", cwd, 10_000);
+          sections.push("## Git Working Tree Preview (top 25)", "```", diff.stdout.trim() || "(clean)", "```", "");
         }
         if (aiRes.exitCode !== 0) {
           outcome = "failed";
           summary = `AI step worker failed (exit ${aiRes.exitCode})`;
         } else {
-          const lastNonEmpty = aiRes.stdout
+          const lastNonEmpty = cleanOut
             .split(/\r?\n/)
             .map((l) => l.trim())
             .filter(Boolean)

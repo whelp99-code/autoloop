@@ -224,9 +224,9 @@ async function cmdAsk(argv: string[]): Promise<number> {
     });
 
     if (syncWait) {
-      const deadline = Date.now() + 300_000;
+      const deadline = Date.now() + 420_000;
       while (Date.now() < deadline) {
-        await ctx.orchestrator.tick();
+        await ctx.orchestrator.driveGoalTick();
         const cur = ctx.store.getWorkItem(res.parent.id);
         if (cur && ["completed", "failed", "blocked", "cancelled"].includes(cur.state)) {
           console.log(JSON.stringify({ parent: cur, steps: ctx.store.listChildren(res.parent.id) }, null, 2));

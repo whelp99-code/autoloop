@@ -38,7 +38,8 @@ export class AutoloopOrchestrator {
   }> {
     const repoCfg = findRepoConfig(this.deps.config, item.repo);
     const localRepo = repoCfg?.localPath;
-    if ((item.track === "github" || item.track === "goal") && localRepo && existsSync(join(localRepo, ".git"))) {
+    const needsWorktree = item.track === "github" || (item.track === "goal" && item.payload.role === "implement");
+    if (needsWorktree && localRepo && existsSync(join(localRepo, ".git"))) {
       const worktreePath = join(this.deps.config.stateDir, "worktrees", item.id);
       if (existsSync(join(worktreePath, ".git")) || existsSync(worktreePath)) {
         return { cwd: worktreePath, worktreePath, branchName: item.branchName };
@@ -79,6 +80,9 @@ export class AutoloopOrchestrator {
     const explicitCwd = typeof item.payload.cwd === "string" ? item.payload.cwd : "";
     if (explicitCwd && existsSync(explicitCwd)) {
       return { cwd: explicitCwd, worktreePath: null, branchName: null };
+    }
+    if (localRepo && existsSync(localRepo)) {
+      return { cwd: localRepo, worktreePath: null, branchName: null };
     }
     return { cwd: this.deps.config.workspaceRoot, worktreePath: null, branchName: null };
   }
@@ -569,6 +573,24 @@ export class AutoloopOrchestrator {
     }
 
     return { dispatched, completedInline };
+  }
+
+  /**
+   * Lightweight goal-execution tick used by `ask --sync` without spamming
+   * systemd/Ovis/GitHub scans every 1.5 seconds.
+   */
+  async driveGoalTick(now = Date.now()): Promise<{ dispatched: number; reconciled: number }> {
+    this.deps.store.requeueExpiredLeases(now);
+    const hideSnap = await this.deps.hide.snapshot();
+    const hideAct = hideSnap.accessState === "connected_act";
+    const recPre = await this.reconcileActiveRuns(now, hideAct);
+    const disp = await this.dispatchQueuedItems(hideAct, now);
+    await new Promise((r) => setTimeout(r, 250));
+    const recPost = await this.reconcileActiveRuns(Date.now(), hideAct);
+    return {
+      dispatched: disp.dispatched,
+      reconciled: recPre.reconciled + recPost.reconciled,
+    };
   }
 
   async tick(options?: { forceGithub?: boolean; now?: number }): Promise<TickSummary> {

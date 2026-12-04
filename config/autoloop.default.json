@@ -6,7 +6,7 @@
   "tmpDir": "/home/jm/.bot-tmp",
   "tickIntervalSeconds": 60,
   "leaseSeconds": 1800,
-  "maxConcurrentExecutions": 2,
+  "maxConcurrentExecutions": 4,
   "agentBackend": {
     "primary": "hc",
     "hidePreferredWhenConnected": true,

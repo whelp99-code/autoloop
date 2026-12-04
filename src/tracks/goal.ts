@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { HideAdapter } from "../adapters/hide.ts";
 import { runAiCliPrompt } from "../ai.ts";
@@ -139,9 +139,9 @@ export async function submitNaturalGoal(
   const title = options?.title?.trim() || goalText.split("\n")[0].slice(0, 80);
 
   const plannerPrompt = [
-    "Decompose the user goal into 2 to 4 minimal, concrete autonomous sub-steps.",
-    "Return ONLY valid JSON: {\"steps\":[{\"role\":\"research|implement|verify\",\"title\":\"...\",\"prompt\":\"...\",\"dependsOnSteps\":[...]}]}.",
-    "Rules: Research before implement when needed; verify step depends on implement; never schedule unauthorized merge/push/Slack broadcast.",
+    "Decompose the user goal into 2 to 5 concrete, parallelizable autonomous sub-steps.",
+    "Return ONLY valid JSON: {\"steps\":[{\"role\":\"research|implement|verify\",\"title\":\"...\",\"prompt\":\"...\",\"cwd\":\"/optional/dir\",\"dependsOnSteps\":[...]}]}.",
+    "Rules: For multiple independent repos/services/checks, create parallel `research` steps with `dependsOnSteps: []` (one per target with explicit `cwd`), plus one final `verify` synthesis step whose `dependsOnSteps` lists all prerequisite indices; use `implement` ONLY when the goal asks to modify files; never schedule unauthorized merge/push/Slack broadcast or ask workers to print secrets.",
     options?.repo ? `Target repository: ${options.repo}` : "",
     options?.cwd ? `Target directory: ${options.cwd}` : "",
     knowledgeSnippet,
@@ -304,6 +304,20 @@ export async function synthesizeCompletedGoals(
       lines.push(`### ${c.stepIndex}. ${c.title} (\`${c.state}\`)`);
       lines.push(`- **Summary**: ${c.resultSummary ?? "(none)"}`);
       lines.push(`- **Receipt**: \`${c.evidencePath ?? "-"}\``);
+      if (c.evidencePath && existsSync(c.evidencePath)) {
+        try {
+          const receiptText = readFileSync(c.evidencePath, "utf-8");
+          const outIdx = receiptText.indexOf("## AI Step Execution Output");
+          const shellIdx = receiptText.indexOf("## Step Shell Verification");
+          const startIdx = outIdx >= 0 ? outIdx : shellIdx;
+          if (startIdx >= 0) {
+            const excerpt = receiptText.slice(startIdx).trim().slice(0, 3200);
+            lines.push("", excerpt);
+          }
+        } catch {
+          // ignore unreadable receipt
+        }
+      }
       lines.push("");
     }
 
