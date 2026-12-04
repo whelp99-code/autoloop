@@ -33,6 +33,48 @@ export async function getHubStatus(config: AutoloopConfig, hc: HcAdapter): Promi
   };
 }
 
+const HUB_INTRO_PROMPT =
+  "You are autoloop-hub, the persistent single entry-point orchestrator in Doriterm (hc) at /home/jm/autoloop. Inspect /home/jm/autoloop/state/latest-status.md when asked and wait for operator instructions. Reply briefly with HUB_READY.";
+
+async function handleHubBootPrompt(
+  config: AutoloopConfig,
+  hc: HcAdapter,
+  term: Awaited<ReturnType<HcAdapter["get"]>>,
+): Promise<boolean> {
+  const statusObj = term?.status as { kind?: string; msg?: string; state?: string } | string | null | undefined;
+  const statusMsg = typeof statusObj === "object" && statusObj !== null ? (statusObj.msg ?? "") : "";
+  const isBlocked = typeof statusObj === "object" && statusObj !== null && statusObj.state === "blocked";
+  if (!isBlocked) return false;
+
+  if (statusMsg.includes("Init-deep")) {
+    const screen = await hc.read(config.hub.sessionName, 40);
+    if (screen.text.includes("Never in this project")) {
+      await hc.keys(config.hub.sessionName, "down", "down", "enter");
+    } else if (screen.text.includes("Skip this time")) {
+      await hc.keys(config.hub.sessionName, "down", "enter");
+    } else {
+      return false;
+    }
+    await new Promise((r) => setTimeout(r, 1500));
+    const postClear = await hc.read(config.hub.sessionName, 30);
+    if (!postClear.text.includes("HUB_READY")) {
+      await hc.send(config.hub.sessionName, HUB_INTRO_PROMPT);
+    }
+    return true;
+  }
+
+  if (statusObj?.kind === "permission" && statusMsg.includes("trust this folder")) {
+    const screen = await hc.read(config.hub.sessionName, 40);
+    if (screen.text.includes(config.hub.cwd) && screen.text.includes("Yes, I trust this folder")) {
+      await hc.keys(config.hub.sessionName, "down", "enter");
+      await new Promise((r) => setTimeout(r, 2500));
+      await hc.send(config.hub.sessionName, HUB_INTRO_PROMPT);
+      return true;
+    }
+  }
+  return false;
+}
+
 export async function ensureHubSession(
   config: AutoloopConfig,
   hc: HcAdapter,
@@ -50,6 +92,7 @@ export async function ensureHubSession(
 
   const existing = await hc.get(config.hub.sessionName);
   if (existing && existing.state !== "finished") {
+    await handleHubBootPrompt(config, hc, existing);
     return { ensured: true, started: false, address: existing.address };
   }
 
@@ -57,14 +100,11 @@ export async function ensureHubSession(
     await hc.remove(config.hub.sessionName);
   }
 
-  const introPrompt =
-    "You are autoloop-hub, the persistent single entry-point orchestrator in Doriterm (hc) at /home/jm/autoloop. Inspect /home/jm/autoloop/state/latest-status.md when asked and wait for operator instructions. Reply briefly with HUB_READY.";
-
   const res = await hc.runBg({
     name: config.hub.sessionName,
     cwd: config.hub.cwd,
     commandOrTemplate: config.hub.template,
-    taskArgs: [introPrompt],
+    taskArgs: [HUB_INTRO_PROMPT],
     outliveParent: true,
     keep: true,
   });
@@ -74,32 +114,38 @@ export async function ensureHubSession(
     return { ensured: false, started: false, address: null, error: res.stderr || res.stdout };
   }
 
-  // Handle first-boot interactive prompts cleanly (OmO Init-deep or Claude folder trust)
-  await new Promise((r) => setTimeout(r, 2000));
-  const afterLaunch = await hc.get(config.hub.sessionName);
-  const statusObj = afterLaunch?.status as { kind?: string; msg?: string; state?: string } | string | null | undefined;
-  const statusMsg = typeof statusObj === "object" && statusObj !== null ? (statusObj.msg ?? "") : "";
-  const isBlocked = typeof statusObj === "object" && statusObj !== null && statusObj.state === "blocked";
-
-  if (isBlocked && statusMsg.includes("Init-deep")) {
-    const screen = await hc.read(config.hub.sessionName, 40);
-    if (screen.text.includes("Skip this time")) {
-      await hc.keys(config.hub.sessionName, "down", "enter");
-      await new Promise((r) => setTimeout(r, 2000));
-      const postClear = await hc.read(config.hub.sessionName, 30);
-      if (!postClear.text.includes("HUB_READY")) {
-        await hc.send(config.hub.sessionName, introPrompt);
-      }
+  // Poll bounded startup window so OmO balance probe + Init-deep / Claude trust prompts settle cleanly
+  let resolvedAddr = res.address;
+  const bootStart = Date.now();
+  const deadline = bootStart + 25_000;
+  let handledPrompt = false;
+  while (Date.now() < deadline) {
+    const cur = await hc.get(config.hub.sessionName);
+    if (cur?.address) resolvedAddr = cur.address;
+    if (!cur || !cur.pid) break;
+    if (await handleHubBootPrompt(config, hc, cur)) {
+      handledPrompt = true;
+      break;
     }
-  } else if (isBlocked && statusObj?.kind === "permission" && statusMsg.includes("trust this folder")) {
-    const screen = await hc.read(config.hub.sessionName, 40);
-    if (screen.text.includes(config.hub.cwd) && screen.text.includes("Yes, I trust this folder")) {
-      await hc.keys(config.hub.sessionName, "down", "enter");
-      await new Promise((r) => setTimeout(r, 2500));
-      await hc.send(config.hub.sessionName, introPrompt);
+    const stObj = cur.status as { state?: string; app?: string } | string | null | undefined;
+    const stState = typeof stObj === "object" && stObj !== null ? stObj.state : stObj;
+    const stApp = typeof stObj === "object" && stObj !== null ? stObj.app : undefined;
+    if (stState === "idle" && (stApp !== "omo" || Date.now() - bootStart >= 19_000)) {
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+
+  if (!handledPrompt) {
+    const screen = await hc.read(config.hub.sessionName, 30);
+    const stCur = await hc.get(config.hub.sessionName);
+    const stObj = stCur?.status as { state?: string } | string | null | undefined;
+    const stState = typeof stObj === "object" && stObj !== null ? stObj.state : stObj;
+    if (stState === "idle" && !screen.text.includes("HUB_READY")) {
+      await hc.send(config.hub.sessionName, HUB_INTRO_PROMPT);
     }
   }
 
-  store?.audit("hub.started", config.hub.sessionName, { address: res.address }, now);
-  return { ensured: true, started: true, address: res.address };
+  store?.audit("hub.started", config.hub.sessionName, { address: resolvedAddr }, now);
+  return { ensured: true, started: true, address: resolvedAddr };
 }
