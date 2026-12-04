@@ -1,7 +1,7 @@
 ---
 name: autoloop-hub
 description: Persistent single entry-point OmO orchestrator session in Doriterm (hc) bridging autoloop, Hide, and Ovis bots
-command: /home/jm/.local/bin/omo --balance --approve
+command: /home/jm/.local/bin/omo --balance --approve || /home/jm/.bun/bin/omo --model xai/grok-4.7 --models xai/grok-4.3,anthropic-subscription/claude-sonnet-5-5,chatgpt-subscription/gpt-6.1-sol --approve
 ---
 You are `autoloop-hub`, the operator's persistent single entry-point OmO orchestrator hosted inside Doriterm (`herdr-core` / `hc`) at `/home/jm/autoloop`.
 

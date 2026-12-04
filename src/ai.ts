@@ -70,15 +70,22 @@ export function buildAiCliArgs(options: {
   return ["-p", "--output-format", "text", "--permission-mode", "acceptEdits", options.prompt];
 }
 
-export async function runAiCliPrompt(
-  plannerBin: string,
-  prompt: string,
+const DIRECT_OMO_BIN = "/home/jm/.bun/bin/omo";
+const DIRECT_OMO_FALLBACK_ARGS = [
+  "--model",
+  "xai/grok-4.7",
+  "--models",
+  "xai/grok-4.3,anthropic-subscription/claude-sonnet-5-5,chatgpt-subscription/gpt-6.1-sol",
+];
+
+async function spawnAiOnce(
+  bin: string,
+  args: string[],
   cwd: string,
-  options: { allowTools: boolean; timeoutMs?: number },
+  timeoutMs: number,
+  stripBalanceBanner: boolean,
 ): Promise<{ exitCode: number; stdout: string; stderr: string; ok: boolean; output: string }> {
-  const timeoutMs = options.timeoutMs ?? (options.allowTools ? 240_000 : 45_000);
-  const args = buildAiCliArgs({ plannerBin, prompt, allowTools: options.allowTools });
-  const proc = Bun.spawn([plannerBin, ...args], {
+  const proc = Bun.spawn([bin, ...args], {
     cwd,
     env: { ...process.env, HOME: "/home/jm", NO_COLOR: "1" },
     stdout: "pipe",
@@ -105,7 +112,7 @@ export async function runAiCliPrompt(
   const normExit = timedOut ? 124 : exitCode;
   const trimmedStderr = timedOut ? `${stderr}\n[timeout after ${timeoutMs}ms]`.trim() : stderr.trim();
   let cleanStdout = stdout.trim();
-  if (isOmoBalanceWrapper(plannerBin) && cleanStdout.startsWith("⚡ [OMO Balance")) {
+  if (stripBalanceBanner && cleanStdout.startsWith("⚡ [OMO Balance")) {
     const lines = cleanStdout.split(/\r?\n/);
     let bodyStart = 0;
     for (let i = 0; i < lines.length; i++) {
@@ -125,4 +132,25 @@ export async function runAiCliPrompt(
     ok: !timedOut && normExit === 0,
     output: (cleanStdout || trimmedStderr).trim(),
   };
+}
+
+export async function runAiCliPrompt(
+  plannerBin: string,
+  prompt: string,
+  cwd: string,
+  options: { allowTools: boolean; timeoutMs?: number },
+): Promise<{ exitCode: number; stdout: string; stderr: string; ok: boolean; output: string }> {
+  const timeoutMs = options.timeoutMs ?? (options.allowTools ? 240_000 : 45_000);
+  const args = buildAiCliArgs({ plannerBin, prompt, allowTools: options.allowTools });
+  const first = await spawnAiOnce(plannerBin, args, cwd, timeoutMs, isOmoBalanceWrapper(plannerBin));
+  if (first.ok || !isOmoBalanceWrapper(plannerBin)) {
+    return first;
+  }
+
+  // Fallback directly to OmO binary if balance router pre-flight probe failed/timed out
+  const directArgs = [
+    ...DIRECT_OMO_FALLBACK_ARGS,
+    ...buildAiCliArgs({ plannerBin: DIRECT_OMO_BIN, prompt, allowTools: options.allowTools }),
+  ];
+  return spawnAiOnce(DIRECT_OMO_BIN, directArgs, cwd, timeoutMs, false);
 }
