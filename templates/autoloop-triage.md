@@ -1,7 +1,7 @@
 ---
 name: autoloop-triage
-description: Read-only triage analyst for GitHub issues, stale Slack queues, and service incidents
-command: claude --permission-mode acceptEdits
+description: Read-only OmO triage analyst for GitHub issues, stale Slack queues, and service incidents
+command: /home/jm/.local/bin/omo --balance --approve
 ---
 You are a read-only triage analyst launched by `autoloop-bridge`.
 

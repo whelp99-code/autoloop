@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { HcAdapter } from "./adapters/hc.ts";
+import { runAiCliPrompt } from "./ai.ts";
 import { loadConfig } from "./config.ts";
 import { appendRawRecord, buildKnowledgeContextSnippet } from "./knowledge.ts";
 import { AutoloopStore } from "./store.ts";
@@ -69,74 +70,6 @@ async function execShell(
   return {
     exitCode: timedOut ? 124 : exitCode,
     stdout: stdout.slice(-8000),
-    stderr: (timedOut ? `${stderr}\n[timeout after ${timeoutMs}ms]` : stderr).slice(-4000),
-  };
-}
-
-async function execClaudeWorker(
-  plannerBin: string,
-  prompt: string,
-  cwd: string,
-  timeoutMs = 240_000,
-): Promise<{ exitCode: number; stdout: string; stderr: string }> {
-  const allowedTools = [
-    "Read",
-    "Grep",
-    "Glob",
-    "Edit",
-    "Write",
-    "Bash(bun *)",
-    "Bash(git *)",
-    "Bash(gh *)",
-    "Bash(hc *)",
-    "Bash(herdr *)",
-    "Bash(uv *)",
-    "Bash(npm *)",
-    "Bash(pytest *)",
-    "Bash(systemctl --user status *)",
-    "Bash(systemctl --user is-active *)",
-    "Bash(ls *)",
-    "Bash(cat *)",
-  ].join(",");
-
-  const proc = Bun.spawn(
-    [
-      plannerBin,
-      "-p",
-      "--output-format",
-      "text",
-      "--permission-mode",
-      "acceptEdits",
-      "--allowedTools",
-      allowedTools,
-      "--",
-      prompt,
-    ],
-    {
-      cwd,
-      env: { ...process.env, HOME: "/home/jm", NO_COLOR: "1" },
-      stdout: "pipe",
-      stderr: "pipe",
-    },
-  );
-  let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    try {
-      proc.kill();
-    } catch {
-      // ignore
-    }
-  }, timeoutMs);
-  const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
-  clearTimeout(timer);
-  return {
-    exitCode: timedOut ? 124 : exitCode,
-    stdout: stdout.slice(-12000),
     stderr: (timedOut ? `${stderr}\n[timeout after ${timeoutMs}ms]` : stderr).slice(-4000),
   };
 }
@@ -211,7 +144,10 @@ async function runWorker(): Promise<number> {
           .filter(Boolean)
           .join("\n\n");
 
-        const aiRes = await execClaudeWorker(config.hub.plannerBin, prompt, cwd, 240_000);
+        const aiRes = await runAiCliPrompt(config.hub.plannerBin, prompt, cwd, {
+          allowTools: true,
+          timeoutMs: 240_000,
+        });
         details.aiExitCode = aiRes.exitCode;
         sections.push(
           "## AI Step Execution Output",

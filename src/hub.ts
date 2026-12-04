@@ -74,17 +74,24 @@ export async function ensureHubSession(
     return { ensured: false, started: false, address: null, error: res.stderr || res.stdout };
   }
 
-  // Handle Claude trust dialog ONLY when strictly confirmed for our dedicated hub cwd
+  // Handle first-boot interactive prompts cleanly (OmO Init-deep or Claude folder trust)
+  await new Promise((r) => setTimeout(r, 2000));
   const afterLaunch = await hc.get(config.hub.sessionName);
   const statusObj = afterLaunch?.status as { kind?: string; msg?: string; state?: string } | string | null | undefined;
-  const isTrustBlocked =
-    typeof statusObj === "object" &&
-    statusObj !== null &&
-    statusObj.state === "blocked" &&
-    statusObj.kind === "permission" &&
-    (statusObj.msg ?? "").includes("trust this folder");
+  const statusMsg = typeof statusObj === "object" && statusObj !== null ? (statusObj.msg ?? "") : "";
+  const isBlocked = typeof statusObj === "object" && statusObj !== null && statusObj.state === "blocked";
 
-  if (isTrustBlocked) {
+  if (isBlocked && statusMsg.includes("Init-deep")) {
+    const screen = await hc.read(config.hub.sessionName, 40);
+    if (screen.text.includes("Skip this time")) {
+      await hc.keys(config.hub.sessionName, "down", "enter");
+      await new Promise((r) => setTimeout(r, 2000));
+      const postClear = await hc.read(config.hub.sessionName, 30);
+      if (!postClear.text.includes("HUB_READY")) {
+        await hc.send(config.hub.sessionName, introPrompt);
+      }
+    }
+  } else if (isBlocked && statusObj?.kind === "permission" && statusMsg.includes("trust this folder")) {
     const screen = await hc.read(config.hub.sessionName, 40);
     if (screen.text.includes(config.hub.cwd) && screen.text.includes("Yes, I trust this folder")) {
       await hc.keys(config.hub.sessionName, "down", "enter");

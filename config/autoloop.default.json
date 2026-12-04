@@ -71,7 +71,7 @@
     "sessionName": "autoloop-hub",
     "template": "autoloop-hub",
     "cwd": "/home/jm/autoloop",
-    "plannerBin": "/home/jm/.local/bin/claude",
+    "plannerBin": "/home/jm/.local/bin/omo",
     "aiWorkerEnabled": true
   },
   "knowledge": {

@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { HideAdapter } from "../adapters/hide.ts";
+import { runAiCliPrompt } from "../ai.ts";
 import {
   appendRawRecord,
   buildKnowledgeContextSnippet,
@@ -24,43 +25,6 @@ export interface GoalPlannerRunner {
   plan(prompt: string, cwd: string): Promise<{ ok: boolean; output: string }>;
 }
 
-async function defaultClaudePlan(
-  plannerBin: string,
-  prompt: string,
-  cwd: string,
-  timeoutMs = 45_000,
-): Promise<{ ok: boolean; output: string }> {
-  const proc = Bun.spawn(
-    [plannerBin, "-p", "--output-format", "text", "--permission-mode", "acceptEdits", prompt],
-    {
-      cwd,
-      env: { ...process.env, HOME: "/home/jm", NO_COLOR: "1" },
-      stdout: "pipe",
-      stderr: "pipe",
-    },
-  );
-  let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    try {
-      proc.kill();
-    } catch {
-      // ignore
-    }
-  }, timeoutMs);
-
-  const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
-  clearTimeout(timer);
-  return {
-    ok: !timedOut && exitCode === 0,
-    output: (stdout || stderr).trim(),
-  };
-}
-
 export function extractPlannedStepsFromText(
   rawText: string,
   goalText: string,
@@ -68,19 +32,26 @@ export function extractPlannedStepsFromText(
   defaultCwd: string | null,
 ): PlannedStepSpec[] {
   const fenced = /```(?:json)?\s*([\s\S]*?)```/.exec(rawText);
-  const candidate = fenced ? fenced[1].trim() : rawText.trim();
-  const arrStart = candidate.indexOf("[");
-  const objStart = candidate.indexOf("{");
+  const candidate = (fenced ? fenced[1] : rawText).trim();
 
   let parsed: unknown = null;
-  try {
-    if (objStart >= 0 && (arrStart < 0 || objStart < arrStart)) {
-      parsed = JSON.parse(candidate.slice(objStart, candidate.lastIndexOf("}") + 1));
-    } else if (arrStart >= 0) {
-      parsed = JSON.parse(candidate.slice(arrStart, candidate.lastIndexOf("]") + 1));
+  for (let i = 0; i < candidate.length; i++) {
+    const ch = candidate[i];
+    if (ch !== "{" && ch !== "[") continue;
+    const endIdx = candidate.lastIndexOf(ch === "{" ? "}" : "]");
+    if (endIdx <= i) continue;
+    try {
+      const attempt = JSON.parse(candidate.slice(i, endIdx + 1)) as unknown;
+      if (
+        Array.isArray(attempt) ||
+        (attempt && typeof attempt === "object" && Array.isArray((attempt as { steps?: unknown }).steps))
+      ) {
+        parsed = attempt;
+        break;
+      }
+    } catch {
+      // keep scanning past leading CLI/router log lines containing braces
     }
-  } catch {
-    parsed = null;
   }
 
   const rawSteps = Array.isArray(parsed)
@@ -183,7 +154,7 @@ export async function submitNaturalGoal(
   let usedAiPlanner = false;
   if (!options?.skipAiPlanner && config.hub.aiWorkerEnabled) {
     const runner: GoalPlannerRunner = options?.planner ?? {
-      plan: (p, cwd) => defaultClaudePlan(config.hub.plannerBin, p, cwd),
+      plan: (p, cwd) => runAiCliPrompt(config.hub.plannerBin, p, cwd, { allowTools: false, timeoutMs: 45_000 }),
     };
     const res = await runner.plan(plannerPrompt, options?.cwd ?? config.workspaceRoot);
     plannerRaw = res.output;

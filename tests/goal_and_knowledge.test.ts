@@ -2,10 +2,11 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { HideAdapter } from "../src/adapters/hide.ts";
+import { buildAiCliArgs, isOmoBinary } from "../src/ai.ts";
 import { loadConfig } from "../src/config.ts";
 import { appendRawRecord, buildKnowledgeContextSnippet, distillKnowledgeFromItem } from "../src/knowledge.ts";
 import { AutoloopStore } from "../src/store.ts";
-import { submitNaturalGoal, synthesizeCompletedGoals } from "../src/tracks/goal.ts";
+import { extractPlannedStepsFromText, submitNaturalGoal, synthesizeCompletedGoals } from "../src/tracks/goal.ts";
 
 describe("Goal decomposition, DAG scheduling, RAW archive & Knowledge distillation", () => {
   test("decomposes goal into dependent steps, preserves RAW, distills knowledge, and synthesizes report", async () => {
@@ -109,5 +110,42 @@ describe("Goal decomposition, DAG scheduling, RAW archive & Knowledge distillati
       store.close();
       rmSync(tmpBase, { recursive: true, force: true });
     }
+  });
+
+  test("builds correct CLI args for omo vs claude planner/worker and ignores leading balance banner", () => {
+    expect(isOmoBinary("/home/jm/.bun/bin/omo")).toBe(true);
+    expect(isOmoBinary("/home/jm/.local/bin/omo")).toBe(true);
+    expect(isOmoBinary("/home/jm/.local/bin/claude")).toBe(false);
+
+    const omoPlan = buildAiCliArgs({
+      plannerBin: "/home/jm/.local/bin/omo",
+      prompt: "Plan goal",
+      allowTools: false,
+    });
+    expect(omoPlan).toEqual(["--balance", "-p", "--mode", "text", "--no-session", "--no-tools", "--", "Plan goal"]);
+
+    const omoDirectWork = buildAiCliArgs({
+      plannerBin: "/home/jm/.bun/bin/omo",
+      prompt: "Execute goal",
+      allowTools: true,
+    });
+    expect(omoDirectWork).toEqual(["-p", "--mode", "text", "--no-session", "--approve", "--", "Execute goal"]);
+
+    const claudePlan = buildAiCliArgs({
+      plannerBin: "/home/jm/.local/bin/claude",
+      prompt: "Plan goal",
+      allowTools: false,
+    });
+    expect(claudePlan).toContain("--permission-mode");
+    expect(claudePlan).toContain("acceptEdits");
+
+    const parsed = extractPlannedStepsFromText(
+      `⚡ [OMO Balance: balance] Excluded: cursor ({ "err": 1 })\n{"steps":[{"role":"verify","title":"Check omo","prompt":"echo OK","dependsOnSteps":[]}]}`,
+      "goal",
+      null,
+      "/tmp",
+    );
+    expect(parsed.length).toBe(1);
+    expect(parsed[0].title).toBe("Check omo");
   });
 });
