@@ -2,9 +2,9 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { HcAdapter } from "./adapters/hc.ts";
 import { redactHideSecrets } from "./adapters/hide.ts";
-import { runAiCliPrompt } from "./ai.ts";
+import { runAiCliPrompt, stripOmoBalanceBanner } from "./ai.ts";
 import { loadConfig } from "./config.ts";
-import { appendRawRecord, buildKnowledgeContextSnippet } from "./knowledge.ts";
+import { appendRawRecord, buildKnowledgeContextSnippet, truncateExcerpt } from "./knowledge.ts";
 import { AutoloopStore } from "./store.ts";
 
 interface CliArgs {
@@ -76,19 +76,20 @@ async function execShell(
 }
 
 function sanitizeWorkerOutput(text: string): string {
-  return redactHideSecrets(text)
+  const cleaned = redactHideSecrets(text)
     .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, "<REDACTED_PRIVATE_KEY>")
     .replace(/((?:api[_-]?key|secret|private[_-]?key|token|password)\s*[:=]\s*["']?)[^\s"'\n]+(["']?)/gi, "$1<REDACTED>$2");
+  return stripOmoBalanceBanner(cleaned);
 }
 
-function readReceiptFindingsExcerpt(path: string | null, maxChars = 2500): string {
+function readReceiptFindingsExcerpt(path: string | null, maxChars = 4000): string {
   if (!path || !existsSync(path)) return "";
   try {
     const raw = readFileSync(path, "utf-8");
     const marker = "## AI Step Execution Output";
     const idx = raw.indexOf(marker);
     const slice = idx >= 0 ? raw.slice(idx) : raw;
-    return slice.trim().slice(0, maxChars);
+    return truncateExcerpt(slice, maxChars);
   } catch {
     return "";
   }

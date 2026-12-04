@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { HideAdapter } from "../src/adapters/hide.ts";
-import { buildAiCliArgs, isOmoBinary } from "../src/ai.ts";
+import { buildAiCliArgs, isOmoBinary, stripOmoBalanceBanner } from "../src/ai.ts";
 import { loadConfig } from "../src/config.ts";
 import { appendRawRecord, buildKnowledgeContextSnippet, distillKnowledgeFromItem } from "../src/knowledge.ts";
 import { AutoloopStore } from "../src/store.ts";
@@ -147,5 +147,75 @@ describe("Goal decomposition, DAG scheduling, RAW archive & Knowledge distillati
     );
     expect(parsed.length).toBe(1);
     expect(parsed[0].title).toBe("Check omo");
+
+    const ansiBanner = [
+      "\x1b[36m⚡ [OMO Balance: balance (verified providers)]\x1b[0m",
+      "   \x1b[90m├─ Verified providers:\x1b[0m xai",
+      "   \x1b[90m└─ Fallback chain:\x1b[0m xai/grok-4.7",
+      "",
+      "Real findings start here",
+    ].join("\n");
+    expect(stripOmoBalanceBanner(ansiBanner)).toBe("Real findings start here");
+  });
+
+  test("synthesizeCompletedGoals preserves >3200-char verify synthesis output and cleanly bounds earlier steps", async () => {
+    const tmpBase = `/home/jm/.bot-tmp/autoloop-synth-test-${crypto.randomUUID().slice(0, 8)}`;
+    mkdirSync(join(tmpBase, "receipts"), { recursive: true, mode: 0o700 });
+
+    const cfg = loadConfig();
+    cfg.workspaceRoot = tmpBase;
+    cfg.stateDir = join(tmpBase, "state");
+    cfg.dbPath = join(tmpBase, "state", "synth.sqlite");
+    cfg.knowledge = {
+      rawDir: join(tmpBase, "state", "raw"),
+      knowledgeDir: join(tmpBase, "knowledge"),
+      reportsDir: join(tmpBase, "state", "reports"),
+      syncToHideMemory: false,
+    };
+
+    const store = new AutoloopStore(cfg.dbPath);
+    const hide = new HideAdapter(cfg);
+
+    try {
+      const planned = await submitNaturalGoal(cfg, store, "Synthesize long report cleanly", {
+        source: "test_synth",
+        now: 20_000,
+        planner: {
+          async plan() {
+            return {
+              ok: true,
+              output: JSON.stringify({
+                steps: [
+                  { role: "research", title: "Verbose step", prompt: "Inspect", dependsOnSteps: [] },
+                  { role: "verify", title: "Final verify", prompt: "Synthesize", dependsOnSteps: [0] },
+                ],
+              }),
+            };
+          },
+        },
+      });
+
+      const r1Path = join(tmpBase, "receipts", "step1.md");
+      const r2Path = join(tmpBase, "receipts", "step2.md");
+      const longResearchLines = Array.from({ length: 120 }, (_, i) => `research-line-${i}: detail-payload`).join("\n");
+      const longVerifyBody = `${"A".repeat(3800)}\n## 우선 조치\n3. Final third priority stays intact.`;
+
+      writeFileSync(r1Path, `## AI Step Execution Output\n\`\`\`\n${longResearchLines}\n\`\`\``, "utf-8");
+      writeFileSync(r2Path, `## AI Step Execution Output\n\`\`\`\n${longVerifyBody}\n\`\`\``, "utf-8");
+
+      store.finishWorkItem(planned.steps[0].id, "completed", { summary: "step1", evidencePath: r1Path }, 21_000);
+      store.finishWorkItem(planned.steps[1].id, "completed", { summary: "step2", evidencePath: r2Path }, 22_000);
+
+      const synth = await synthesizeCompletedGoals(cfg, store, hide, false, 23_000);
+      expect(synth.synthesized).toBe(1);
+
+      const parent = store.getWorkItem(planned.parent.id)!;
+      const reportText = readFileSync(parent.evidencePath!, "utf-8");
+      expect(reportText).toContain("...(truncated at 4000 chars;");
+      expect(reportText).toContain("3. Final third priority stays intact.");
+    } finally {
+      store.close();
+      rmSync(tmpBase, { recursive: true, force: true });
+    }
   });
 });

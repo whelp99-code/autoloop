@@ -183,3 +183,22 @@ export function buildKnowledgeContextSnippet(
     ),
   ].join("\n");
 }
+
+/**
+ * Truncate an excerpt cleanly near a newline boundary when exceeding maxChars.
+ */
+export function truncateExcerpt(
+  text: string,
+  maxChars: number,
+  truncationNote?: string,
+): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= maxChars) return trimmed;
+  let cut = trimmed.slice(0, maxChars);
+  const lastNewline = cut.lastIndexOf("\n");
+  if (lastNewline > Math.floor(maxChars * 0.5)) {
+    cut = cut.slice(0, lastNewline);
+  }
+  const cleanCut = cut.trimEnd();
+  return truncationNote ? `${cleanCut}\n\n${truncationNote}` : cleanCut;
+}

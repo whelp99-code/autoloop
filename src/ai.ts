@@ -78,6 +78,37 @@ const DIRECT_OMO_FALLBACK_ARGS = [
   "xai/grok-4.3,anthropic-subscription/claude-sonnet-5-5,chatgpt-subscription/gpt-6.1-sol",
 ];
 
+const ANSI_ESCAPE_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
+
+/**
+ * Strip the leading OmO Balance pre-flight banner (including ANSI-colored lines)
+ * while leaving actual command/model output untouched.
+ */
+export function stripOmoBalanceBanner(text: string): string {
+  const trimmed = text.trim();
+  if (!trimmed) return "";
+  const lines = trimmed.split(/\r?\n/);
+  const firstPlain = lines[0].replace(ANSI_ESCAPE_RE, "").trim();
+  if (!firstPlain.startsWith("⚡ [OMO Balance")) {
+    return trimmed;
+  }
+  let bodyStart = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const plain = lines[i].replace(ANSI_ESCAPE_RE, "").trim();
+    if (
+      plain === "" ||
+      plain.startsWith("⚡ [") ||
+      plain.startsWith("├─") ||
+      plain.startsWith("└─")
+    ) {
+      bodyStart = i + 1;
+    } else {
+      break;
+    }
+  }
+  return lines.slice(bodyStart).join("\n").trim();
+}
+
 async function spawnAiOnce(
   bin: string,
   args: string[],
@@ -111,20 +142,7 @@ async function spawnAiOnce(
 
   const normExit = timedOut ? 124 : exitCode;
   const trimmedStderr = timedOut ? `${stderr}\n[timeout after ${timeoutMs}ms]`.trim() : stderr.trim();
-  let cleanStdout = stdout.trim();
-  if (stripBalanceBanner && cleanStdout.startsWith("⚡ [OMO Balance")) {
-    const lines = cleanStdout.split(/\r?\n/);
-    let bodyStart = 0;
-    for (let i = 0; i < lines.length; i++) {
-      const t = lines[i].trim();
-      if (t === "" || t.startsWith("⚡ [") || t.startsWith("├─") || t.startsWith("└─")) {
-        bodyStart = i + 1;
-      } else {
-        break;
-      }
-    }
-    cleanStdout = lines.slice(bodyStart).join("\n").trim();
-  }
+  let cleanStdout = stripBalanceBanner ? stripOmoBalanceBanner(stdout) : stdout.trim();
   return {
     exitCode: normExit,
     stdout: cleanStdout.slice(-12000),

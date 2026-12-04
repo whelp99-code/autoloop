@@ -1,12 +1,13 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { HideAdapter } from "../adapters/hide.ts";
-import { runAiCliPrompt } from "../ai.ts";
+import { runAiCliPrompt, stripOmoBalanceBanner } from "../ai.ts";
 import {
   appendRawRecord,
   buildKnowledgeContextSnippet,
   distillKnowledgeFromItem,
   maybeSyncKnowledgeToHideMemory,
+  truncateExcerpt,
 } from "../knowledge.ts";
 import type { AutoloopStore } from "../store.ts";
 import type { AutoloopConfig, WorkItem } from "../types.ts";
@@ -311,7 +312,15 @@ export async function synthesizeCompletedGoals(
           const shellIdx = receiptText.indexOf("## Step Shell Verification");
           const startIdx = outIdx >= 0 ? outIdx : shellIdx;
           if (startIdx >= 0) {
-            const excerpt = receiptText.slice(startIdx).trim().slice(0, 3200);
+            const stepRole = typeof c.payload.role === "string" ? c.payload.role : "";
+            const isFinalOrVerify = stepRole === "verify" || c.stepIndex === children.length;
+            const maxExcerptChars = isFinalOrVerify ? 24_000 : 4_000;
+            const stepBody = stripOmoBalanceBanner(receiptText.slice(startIdx));
+            const excerpt = truncateExcerpt(
+              stepBody,
+              maxExcerptChars,
+              `...(truncated at ${maxExcerptChars} chars; full output in \`${c.evidencePath}\`)`,
+            );
             lines.push("", excerpt);
           }
         } catch {
