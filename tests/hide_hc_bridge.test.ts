@@ -205,6 +205,7 @@ describe("Hide adapter & Improvement gap tracker", () => {
       cfg.hub.enabled = false;
 
       let ended = false;
+      let spawnArgs: string[] = [];
       const hide = new HideAdapter(cfg, {
         async exec(args) {
           if (args[0] === "status" && args[1] === "--json") {
@@ -227,6 +228,7 @@ describe("Hide adapter & Improvement gap tracker", () => {
             return { exitCode: 0, stderr: "", stdout: JSON.stringify({ ok: true, value: { panes: [], agents: [] } }) };
           }
           if (args[0] === "agent" && args[1] === "spawn") {
+            spawnArgs = args;
             return { exitCode: 0, stderr: "", stdout: JSON.stringify({ ok: true, value: { spawn: { id: "spn-9", child: "agent-99" } } }) };
           }
           if (args[0] === "agent" && args[1] === "show") {
@@ -284,6 +286,7 @@ describe("Hide adapter & Improvement gap tracker", () => {
         const done = store.getWorkItem(item.id)!;
         expect(done.state).toBe("completed");
         expect(done.executionBackend).toBe("hide");
+        expect(spawnArgs).toContain("codex");
         expect(ended).toBe(false); // runtime was already "ended"
         expect(store.listKnowledgeNotes(10).length).toBe(1);
       } finally {

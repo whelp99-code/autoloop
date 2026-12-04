@@ -202,3 +202,92 @@ export function truncateExcerpt(
   const cleanCut = cut.trimEnd();
   return truncationNote ? `${cleanCut}\n\n${truncationNote}` : cleanCut;
 }
+
+/**
+ * Record a completed fast inline hub turn into work_items, RAW JSONL, and distilled Knowledge
+ * so even non-DAG Tier-0 responses contribute to institutional memory.
+ */
+export async function recordInlineHubTurn(
+  config: AutoloopConfig,
+  store: AutoloopStore,
+  hide: HideAdapter,
+  hideConnectedAct: boolean,
+  params: {
+    title: string;
+    summary: string;
+    repo?: string | null;
+    details?: string;
+    outcome?: "completed" | "failed" | "blocked";
+  },
+  now = Date.now(),
+): Promise<{
+  itemId: string;
+  rawPath: string;
+  topicKey: string;
+  hits: number;
+  hideSynced: boolean;
+}> {
+  const outcome = params.outcome ?? "completed";
+  const enq = store.enqueueWorkItem(
+    {
+      dedupeKey: `hub_inline:${now}:${crypto.randomUUID().slice(0, 8)}`,
+      track: "goal",
+      kind: "hub_inline",
+      source: "hub_inline",
+      repo: params.repo ?? null,
+      targetRef: "autoloop-hub#inline",
+      title: `[Inline] ${params.title.slice(0, 100)}`,
+      description: params.details?.trim() || params.summary,
+      payload: {
+        inlineSummary: params.summary,
+        details: params.details ?? "",
+      },
+      priority: 50,
+    },
+    now,
+  );
+  store.finishWorkItem(
+    enq.item.id,
+    outcome,
+    { summary: params.summary.slice(0, 240) },
+    now,
+  );
+
+  const raw = appendRawRecord(
+    config,
+    store,
+    {
+      itemId: enq.item.id,
+      track: "goal",
+      eventKind: "hub.inline_completed",
+      payload: {
+        title: params.title,
+        repo: params.repo ?? null,
+        summary: params.summary,
+        details: (params.details ?? "").slice(0, 4000),
+      },
+    },
+    now,
+  );
+
+  const note = distillKnowledgeFromItem(
+    config,
+    store,
+    enq.item,
+    {
+      outcome,
+      summary: params.summary,
+      detailsText: params.details,
+      rawFilePath: raw.filePath,
+    },
+    now,
+  );
+  const hideRes = await maybeSyncKnowledgeToHideMemory(config, hide, hideConnectedAct, note);
+  return {
+    itemId: enq.item.id,
+    rawPath: raw.filePath,
+    topicKey: note.topicKey,
+    hits: note.hits,
+    hideSynced: hideRes.synced,
+  };
+}

@@ -79,6 +79,20 @@ describe("Track 1 GitHub scanner", () => {
       // Re-scanning same SHA must enqueue 0 duplicates
       const r2 = await runGitHubScan(cfg, store, gh, 1_500_000, true);
       expect(r2.enqueued).toBe(0);
+
+      // Local existing checkout sets preferHide=true on PR/CI fix work
+      cfg.github.repos[0].localPath = process.cwd();
+      const r3 = await runGitHubScan(cfg, store, gh, 2_000_000, true);
+      expect(r3.enqueued).toBe(0); // same dedupeKey already completed/queued
+      const newStore = new AutoloopStore(":memory:");
+      try {
+        const rLocal = await runGitHubScan(cfg, newStore, gh, 2_100_000, true);
+        expect(rLocal.enqueued).toBe(2);
+        const localItems = newStore.listWorkItems({ track: "github" });
+        expect(localItems.every((it) => it.payload.preferHide === true)).toBe(true);
+      } finally {
+        newStore.close();
+      }
     } finally {
       store.close();
     }

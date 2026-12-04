@@ -248,8 +248,8 @@ export class AutoloopOrchestrator {
         const isTerminal =
           shown.lifecycle === "ended" ||
           shown.lifecycle === "closed" ||
-          (shown.activity === "stopped" && now - run.startedAt >= 3000) ||
-          Boolean(shown.waitingCause && now - run.startedAt >= 3000);
+          (shown.activity === "stopped" && now - run.startedAt >= 12_000) ||
+          Boolean(shown.waitingCause && now - run.startedAt >= 12_000);
         if (!isTerminal) {
           continue;
         }
@@ -397,7 +397,6 @@ export class AutoloopOrchestrator {
       );
       if (!leased) break;
 
-      const { cwd, worktreePath, branchName } = await this.prepareExecutionCwd(leased);
       const receiptsDir = join(this.deps.config.stateDir, "receipts");
       mkdirSync(receiptsDir, { recursive: true, mode: 0o700 });
 
@@ -407,6 +406,7 @@ export class AutoloopOrchestrator {
       const workerName = `al-${leased.id.slice(-8)}`;
 
       if (this.deps.config.agentBackend.dryDispatch) {
+        const { cwd, worktreePath, branchName } = await this.prepareExecutionCwd(leased);
         writeFileSync(
           receiptJsonPath,
           JSON.stringify({ schemaVersion: 1, itemId: leased.id, runId, outcome: "completed", summary: "dryDispatch simulated completion", completedAt: now }, null, 2),
@@ -447,9 +447,10 @@ export class AutoloopOrchestrator {
         continue;
       }
 
-      // Check whether Hide Act dispatch is explicitly requested & connected
+      // Check Hide Act dispatch before pre-creating an autoloop git worktree so Hide can manage its own worktree cleanly
       const repoCfg = findRepoConfig(this.deps.config, leased.repo);
-      const hideRepoPath = repoCfg?.localPath ?? cwd;
+      const explicitCwd = typeof leased.payload.cwd === "string" && existsSync(leased.payload.cwd) ? leased.payload.cwd : "";
+      const hideRepoPath = repoCfg?.localPath ?? (explicitCwd || this.deps.config.workspaceRoot);
       const prefersHide =
         this.deps.config.agentBackend.hidePreferredWhenConnected &&
         hideConnectedAct &&
@@ -460,14 +461,19 @@ export class AutoloopOrchestrator {
       if (prefersHide) {
         const briefFile = join(receiptsDir, `${leased.id}-brief.md`);
         writeFileSync(briefFile, `${leased.title}\n\n${leased.description}\n`, "utf-8");
-        const spawnBranch = branchName ?? (existsSync(join(hideRepoPath, ".git")) ? `autoloop/${leased.id.slice(-8)}` : undefined);
+        const isGitRepo = existsSync(join(hideRepoPath, ".git"));
+        const hideBranch = isGitRepo ? `autoloop/${leased.id.slice(-8)}-${runId.slice(-4)}` : undefined;
+        const hideWorktree = isGitRepo
+          ? join(this.deps.config.stateDir, "worktrees", `${leased.id}-${runId.slice(-4)}`)
+          : undefined;
         const spawn = await this.deps.hide.spawnAgent({
           repoPath: hideRepoPath,
           name: workerName,
-          intent: leased.id,
-          kind: "claude",
+          intent: `${leased.id}:${runId}`,
+          kind: "codex",
           briefFile,
-          branch: spawnBranch,
+          branch: hideBranch,
+          worktreePath: hideWorktree,
         });
         if (spawn.ok) {
           backendUsed = "hide";
@@ -480,8 +486,8 @@ export class AutoloopOrchestrator {
             terminalId: null,
             hideMissionId: null,
             hideAgentId: spawn.agentId ?? null,
-            cwd,
-            worktreePath,
+            cwd: hideWorktree ?? hideRepoPath,
+            worktreePath: hideWorktree ?? null,
             status: "running",
             exitCode: null,
             receiptPath: receiptMdPath,
@@ -508,6 +514,8 @@ export class AutoloopOrchestrator {
           now,
         );
       }
+
+      const { cwd, worktreePath, branchName } = await this.prepareExecutionCwd(leased);
 
       const workerScript = join(import.meta.dir, "worker.ts");
       const hcRes = await this.deps.hc.runBg({

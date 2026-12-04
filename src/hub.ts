@@ -1,6 +1,28 @@
+import { copyFileSync, existsSync, mkdirSync, readdirSync } from "node:fs";
+import { join } from "node:path";
 import type { HcAdapter } from "./adapters/hc.ts";
 import type { AutoloopStore } from "./store.ts";
 import type { AutoloopConfig } from "./types.ts";
+
+/**
+ * Sync repository Doriterm templates into `~/.config/herdr-core/templates`
+ * so live `hc` spawns always run the latest prompt & fallback commands.
+ */
+export function syncTemplatesToHerdrCore(
+  workspaceRoot: string,
+  destDir = "/home/jm/.config/herdr-core/templates",
+): string[] {
+  const srcDir = join(workspaceRoot, "templates");
+  if (!existsSync(srcDir)) return [];
+  mkdirSync(destDir, { recursive: true, mode: 0o755 });
+  const synced: string[] = [];
+  for (const name of readdirSync(srcDir)) {
+    if (!name.endsWith(".md")) continue;
+    copyFileSync(join(srcDir, name), join(destDir, name));
+    synced.push(name);
+  }
+  return synced;
+}
 
 export interface HubStatus {
   running: boolean;
@@ -84,6 +106,8 @@ export async function ensureHubSession(
   if (!config.hub.enabled) {
     return { ensured: false, started: false, address: null };
   }
+
+  syncTemplatesToHerdrCore(config.workspaceRoot);
 
   const ping = await hc.ping();
   if (!ping.ok) {

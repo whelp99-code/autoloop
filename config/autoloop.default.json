@@ -94,7 +94,7 @@
         "repo": "whelp99-code/second-brain-app",
         "localPath": "/home/jm/orca/projects/second-brain-app",
         "testCommand": "uv run ruff check sb tests",
-        "defaultBranch": "main"
+        "defaultBranch": "master"
       },
       {
         "repo": "whelp99-code/jm-omo",
@@ -112,7 +112,7 @@
         "repo": "whelp99-code/ai-crm-project-manager",
         "localPath": "/home/jm/orca/projects/AI-CRM+PM",
         "testCommand": "",
-        "defaultBranch": "main"
+        "defaultBranch": "master"
       },
       {
         "repo": "whelp99-code/mail-intelligence",

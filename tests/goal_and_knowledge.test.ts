@@ -4,7 +4,13 @@ import { join } from "node:path";
 import { HideAdapter } from "../src/adapters/hide.ts";
 import { buildAiCliArgs, isOmoBinary, stripOmoBalanceBanner } from "../src/ai.ts";
 import { loadConfig } from "../src/config.ts";
-import { appendRawRecord, buildKnowledgeContextSnippet, distillKnowledgeFromItem } from "../src/knowledge.ts";
+import { syncTemplatesToHerdrCore } from "../src/hub.ts";
+import {
+  appendRawRecord,
+  buildKnowledgeContextSnippet,
+  distillKnowledgeFromItem,
+  recordInlineHubTurn,
+} from "../src/knowledge.ts";
 import { AutoloopStore } from "../src/store.ts";
 import { extractPlannedStepsFromText, submitNaturalGoal, synthesizeCompletedGoals } from "../src/tracks/goal.ts";
 
@@ -200,7 +206,7 @@ describe("Goal decomposition, DAG scheduling, RAW archive & Knowledge distillati
       const longResearchLines = Array.from({ length: 120 }, (_, i) => `research-line-${i}: detail-payload`).join("\n");
       const longVerifyBody = `${"A".repeat(3800)}\n## 우선 조치\n3. Final third priority stays intact.`;
 
-      writeFileSync(r1Path, `## AI Step Execution Output\n\`\`\`\n${longResearchLines}\n\`\`\``, "utf-8");
+      writeFileSync(r1Path, `# Hide Worker Receipt\n- Agent: agent-1\n\`\`\`\n${longResearchLines}\n\`\`\``, "utf-8");
       writeFileSync(r2Path, `## AI Step Execution Output\n\`\`\`\n${longVerifyBody}\n\`\`\``, "utf-8");
 
       store.finishWorkItem(planned.steps[0].id, "completed", { summary: "step1", evidencePath: r1Path }, 21_000);
@@ -213,6 +219,73 @@ describe("Goal decomposition, DAG scheduling, RAW archive & Knowledge distillati
       const reportText = readFileSync(parent.evidencePath!, "utf-8");
       expect(reportText).toContain("...(truncated at 4000 chars;");
       expect(reportText).toContain("3. Final third priority stays intact.");
+    } finally {
+      store.close();
+      rmSync(tmpBase, { recursive: true, force: true });
+    }
+  });
+
+  test("records inline hub turns into RAW & Knowledge, marks implement preferHide, and syncs templates", async () => {
+    const tmpBase = `/home/jm/.bot-tmp/autoloop-inline-test-${crypto.randomUUID().slice(0, 8)}`;
+    const destTplDir = join(tmpBase, "hc-templates");
+    mkdirSync(tmpBase, { recursive: true, mode: 0o700 });
+
+    const cfg = loadConfig();
+    cfg.stateDir = join(tmpBase, "state");
+    cfg.dbPath = join(tmpBase, "state", "inline.sqlite");
+    cfg.knowledge = {
+      rawDir: join(tmpBase, "state", "raw"),
+      knowledgeDir: join(tmpBase, "knowledge"),
+      reportsDir: join(tmpBase, "state", "reports"),
+      syncToHideMemory: false,
+    };
+
+    const store = new AutoloopStore(cfg.dbPath);
+    const hide = new HideAdapter(cfg);
+
+    try {
+      const rec = await recordInlineHubTurn(
+        cfg,
+        store,
+        hide,
+        false,
+        {
+          title: "Check 5 repo status",
+          summary: "Checked 5 repos read-only: all dirty checkouts intact",
+          repo: "whelp99-code/second-brain-app",
+          details: "second-brain-app master dirty=302",
+        },
+        30_000,
+      );
+      expect(existsSync(rec.rawPath)).toBe(true);
+      expect(rec.hits).toBe(1);
+      expect(store.listRawRecords(rec.itemId).length).toBe(1);
+      expect(readFileSync(join(cfg.knowledge.knowledgeDir, "index.md"), "utf-8")).toContain("hub_inline");
+
+      const goal = await submitNaturalGoal(cfg, store, "Fix test issue", {
+        cwd: "/home/jm/orca/projects/second-brain-app",
+        now: 31_000,
+        planner: {
+          async plan() {
+            return {
+              ok: true,
+              output: JSON.stringify({
+                steps: [
+                  { role: "research", title: "Read", prompt: "Inspect", dependsOnSteps: [] },
+                  { role: "implement", title: "Patch", prompt: "Edit", dependsOnSteps: [0] },
+                ],
+              }),
+            };
+          },
+        },
+      });
+      expect(goal.steps[0].repo).toBe("whelp99-code/second-brain-app");
+      expect(goal.steps[0].payload.preferHide).toBe(false);
+      expect(goal.steps[1].payload.preferHide).toBe(true);
+
+      const synced = syncTemplatesToHerdrCore(cfg.workspaceRoot, destTplDir);
+      expect(synced).toContain("autoloop-hub.md");
+      expect(existsSync(join(destTplDir, "autoloop-hub.md"))).toBe(true);
     } finally {
       store.close();
       rmSync(tmpBase, { recursive: true, force: true });

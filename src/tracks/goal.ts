@@ -117,6 +117,13 @@ export function extractPlannedStepsFromText(
   ];
 }
 
+function inferRepoForCwd(config: AutoloopConfig, cwd: string | null | undefined): string | null {
+  if (!cwd) return null;
+  const normalized = cwd.replace(/\/+$/, "");
+  const matched = config.github.repos.find((r) => r.localPath && r.localPath.replace(/\/+$/, "") === normalized);
+  return matched?.repo ?? null;
+}
+
 export async function submitNaturalGoal(
   config: AutoloopConfig,
   store: AutoloopStore,
@@ -205,13 +212,14 @@ export async function submitNaturalGoal(
       .filter((idx) => idx >= 0 && idx < createdSteps.length)
       .map((idx) => createdSteps[idx].id);
 
+    const specRepo = spec.repo ?? inferRepoForCwd(config, spec.cwd ?? options?.cwd) ?? options?.repo ?? null;
     const stepEnq = store.enqueueWorkItem(
       {
         dedupeKey: `goal_step:${parent.id}:${i}`,
         track: "goal",
         kind: "goal_step",
         source: options?.source ?? "ask_cli",
-        repo: spec.repo ?? options?.repo ?? null,
+        repo: specRepo,
         targetRef: `${parent.id}#step-${i + 1}`,
         title: `[Goal ${i + 1}/${plannedSteps.length} · ${spec.role}] ${spec.title}`,
         description: spec.prompt,
@@ -222,6 +230,7 @@ export async function submitNaturalGoal(
           cwd: spec.cwd ?? options?.cwd ?? null,
           shellCommand: spec.shellCommand ?? null,
           knowledgeSnippet,
+          preferHide: spec.role === "implement",
         },
         priority: (options?.priority ?? 85) - i,
         parentItemId: parent.id,
@@ -310,7 +319,8 @@ export async function synthesizeCompletedGoals(
           const receiptText = readFileSync(c.evidencePath, "utf-8");
           const outIdx = receiptText.indexOf("## AI Step Execution Output");
           const shellIdx = receiptText.indexOf("## Step Shell Verification");
-          const startIdx = outIdx >= 0 ? outIdx : shellIdx;
+          const hideIdx = receiptText.indexOf("# Hide Worker Receipt");
+          const startIdx = outIdx >= 0 ? outIdx : shellIdx >= 0 ? shellIdx : hideIdx;
           if (startIdx >= 0) {
             const stepRole = typeof c.payload.role === "string" ? c.payload.role : "";
             const isFinalOrVerify = stepRole === "verify" || c.stepIndex === children.length;

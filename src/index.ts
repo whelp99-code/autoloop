@@ -7,9 +7,9 @@ import { HideAdapter } from "./adapters/hide.ts";
 import { SlackReadAdapter } from "./adapters/slack.ts";
 import { SystemdHealthAdapter } from "./adapters/systemd.ts";
 import { loadConfig } from "./config.ts";
-import { ensureHubSession, getHubStatus } from "./hub.ts";
+import { ensureHubSession, getHubStatus, syncTemplatesToHerdrCore } from "./hub.ts";
 import { seedInitialGaps, writeImprovementsFile } from "./improvements.ts";
-import { writeKnowledgeFiles } from "./knowledge.ts";
+import { recordInlineHubTurn, writeKnowledgeFiles } from "./knowledge.ts";
 import { AutoloopOrchestrator } from "./orchestrator.ts";
 import { writeStatusReport } from "./report.ts";
 import { AutoloopStore } from "./store.ts";
@@ -163,6 +163,9 @@ async function cmdSetupHide(argv: string[]): Promise<number> {
 }
 
 async function cmdSetupDoriterm(argv: string[]): Promise<number> {
+  const ctx = buildContext();
+  ctx.store.close();
+  const syncedTemplates = syncTemplatesToHerdrCore(ctx.config.workspaceRoot);
   const stateDir = "/home/jm/.local/state/doriface-host";
   const runHost = async (args: string[]) => {
     const proc = Bun.spawn(["/home/jm/.local/bin/doriface-host", ...args, "--state-dir", stateDir], {
@@ -188,6 +191,7 @@ async function cmdSetupDoriterm(argv: string[]): Promise<number> {
     JSON.stringify(
       {
         stateDir,
+        syncedTemplates,
         devices: devices.output,
         mcp: mcp.output,
         pairCommand: `doriface-host pair --state-dir ${stateDir}`,
@@ -348,6 +352,35 @@ function cmdKnowledge(argv: string[]): number {
   }
 }
 
+async function cmdLogTurn(argv: string[]): Promise<number> {
+  const ctx = buildContext();
+  try {
+    const title = getFlagValue(argv, "--title")?.trim() ?? "";
+    const summary = getFlagValue(argv, "--summary")?.trim() ?? "";
+    const repo = getFlagValue(argv, "--repo") ?? null;
+    const details = getFlagValue(argv, "--details") ?? "";
+    const outcomeRaw = getFlagValue(argv, "--outcome");
+    const outcome: "completed" | "failed" | "blocked" =
+      outcomeRaw === "failed" || outcomeRaw === "blocked" ? outcomeRaw : "completed";
+    if (!title || !summary) {
+      console.error('Usage: log-turn --title "<t>" --summary "<s>" [--repo <owner/repo>] [--details "<text>"]');
+      return 1;
+    }
+    const hideSnap = await ctx.hide.snapshot();
+    const res = await recordInlineHubTurn(
+      ctx.config,
+      ctx.store,
+      ctx.hide,
+      hideSnap.accessState === "connected_act",
+      { title, summary, repo, details, outcome },
+    );
+    console.log(JSON.stringify({ ok: true, ...res }, null, 2));
+    return 0;
+  } finally {
+    ctx.store.close();
+  }
+}
+
 async function cmdStatus(): Promise<number> {
   const ctx = buildContext();
   try {
@@ -447,6 +480,8 @@ async function main(): Promise<number> {
       return cmdHub(rest);
     case "knowledge":
       return cmdKnowledge(rest);
+    case "log-turn":
+      return cmdLogTurn(rest);
     case "status":
     case "report":
       return cmdStatus();
@@ -467,6 +502,7 @@ async function main(): Promise<number> {
           "  hub status|ensure|read|send  Manage persistent autoloop-hub entry point in Doriterm (hc)",
           "  ovis status|read|send        Bridge to existing Ovis (herdr) workspaces & bots safely",
           "  knowledge list|search|rebuild  Query distilled knowledge cards from RAW runs",
+          "  log-turn --title ... --summary ... Record fast inline hub reply to RAW + Knowledge",
           "  setup-hide [--request]       Check Hide connection state / request access",
           "  setup-doriterm [--enable-mcp]  Inspect Doriterm device pairing & MCP state",
           "  status | report              Print & refresh latest status markdown/JSON",
