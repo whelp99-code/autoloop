@@ -40,8 +40,8 @@ bun test                      # 전체 테스트 스위트 (tests/)
 #    (휴대폰 등 다른 기기 추가 페어링이 필요할 때만 실행)
 /home/jm/autoloop/scripts/pair-doriterm.sh
 
-# 2. Hide 웹 UI 접속 주소 확인 (`hided` 3324168 실행 중, Web UI Settings > External tools 확인 가능)
-#    참고: headless hide-trial(hided.service) 외부에서는 `hide access request`가 `hide_unavailable`을 반환함(GAP-008)
+# 2. Hide 외부 도구 (`autoloop-bridge`) — `Act` 권한 연결 완료 (`toolHomeDir: state/hide-tool-home`)
+#    상태 확인 / 웹 UI 주소 출력:
 /home/jm/autoloop/scripts/connect-hide.sh
 ```
 

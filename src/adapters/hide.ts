@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import type { AutoloopConfig, HideBridgeSnapshot } from "../types.ts";
 
@@ -9,15 +9,30 @@ export interface HideRunner {
   ): Promise<{ exitCode: number; stdout: string; stderr: string }>;
 }
 
+const HIDE_PANE_ENV_VARS = [
+  "HIDE_PANE_ID",
+  "HIDE_CAP_REF",
+  "HIDE_INSTALL",
+  "HIDE_INSTALL_CLI",
+  "XDG_STATE_HOME",
+] as const;
+
 async function defaultHideExec(
   bin: string,
   args: string[],
   options: { cwd: string; env: Record<string, string>; timeoutMs?: number },
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+  const cleanEnv: Record<string, string> = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (v !== undefined) cleanEnv[k] = v;
+  }
+  for (const k of HIDE_PANE_ENV_VARS) {
+    delete cleanEnv[k];
+  }
   const proc = Bun.spawn([bin, ...args], {
     cwd: options.cwd,
     env: {
-      ...process.env,
+      ...cleanEnv,
       NO_COLOR: "1",
       ...options.env,
     },
@@ -65,11 +80,73 @@ export class HideAdapter {
     };
   }
 
+  private toolHomeDir(): string {
+    return this.config.hide.toolHomeDir || this.config.hide.homeDir;
+  }
+
   private hideEnv(): Record<string, string> {
+    const toolHome = this.toolHomeDir();
+    if (this.config.hide.toolHomeDir) {
+      mkdirSync(toolHome, { recursive: true, mode: 0o700 });
+    }
     return {
-      HOME: this.config.hide.homeDir,
+      HOME: toolHome,
       HIDE_STATE_DIR: this.config.hide.stateDir,
       HIDE_ACCESS: this.config.hide.accessToolName,
+    };
+  }
+
+  private async execJson<T = Record<string, unknown>>(
+    args: string[],
+    cwd: string,
+    timeoutMs?: number,
+  ): Promise<{
+    ok: boolean;
+    value?: T;
+    code?: string;
+    message?: string;
+    raw?: Record<string, unknown>;
+    execRes: { exitCode: number; stdout: string; stderr: string };
+  }> {
+    const res = await this.runner.exec(args, {
+      cwd,
+      env: this.hideEnv(),
+      timeoutMs,
+    });
+    const text = res.stdout.trim();
+    if (text) {
+      try {
+        const parsed = JSON.parse(text) as {
+          ok?: boolean;
+          value?: T;
+          reason?: string;
+          next_action?: string;
+          error?: { code?: string; message?: string };
+        };
+        if (parsed.ok) {
+          return {
+            ok: true,
+            value: parsed.value,
+            raw: parsed as unknown as Record<string, unknown>,
+            execRes: res,
+          };
+        }
+        return {
+          ok: false,
+          code: parsed.error?.code ?? parsed.reason ?? `exit_${res.exitCode}`,
+          message: parsed.error?.message ?? parsed.next_action ?? redactHideSecrets(text),
+          raw: parsed as unknown as Record<string, unknown>,
+          execRes: res,
+        };
+      } catch {
+        // fall through to non-JSON handling
+      }
+    }
+    return {
+      ok: res.exitCode === 0,
+      code: res.exitCode === 0 ? undefined : `exit_${res.exitCode}`,
+      message: redactHideSecrets(res.stderr.trim() || text || `exit ${res.exitCode}`),
+      execRes: res,
     };
   }
 
@@ -275,19 +352,31 @@ export class HideAdapter {
   async psCount(cwdOverride?: string | null): Promise<number> {
     const cwd = cwdOverride ?? this.pickRegisteredCwd();
     if (!cwd) return 0;
-    const res = await this.runner.exec(["ps", "--all", "--json"], {
-      cwd,
-      env: this.hideEnv(),
-    });
-    if (res.exitCode !== 0) return 0;
-    try {
-      const parsed = JSON.parse(res.stdout) as {
-        value?: { agents?: Array<{ state?: string }> };
-      };
-      return (parsed.value?.agents ?? []).filter((a) => a.state === "running").length;
-    } catch {
-      return 0;
+    const res = await this.execJson<{
+      panes?: Array<{ agent?: { id?: string | null; state?: string | null } | null }>;
+      agents?: Array<{ id?: string | null; state?: string | null }>;
+    }>(["ps", "--all", "--json"], cwd);
+    if (!res.ok) return 0;
+
+    const inactiveStates = new Set(["ended", "asleep", "closed", "disconnected"]);
+    const liveIds = new Set<string>();
+    let unnamedLive = 0;
+
+    for (const pane of res.value?.panes ?? []) {
+      const ag = pane.agent;
+      if (!ag) continue;
+      if (!ag.state || !inactiveStates.has(ag.state)) {
+        if (ag.id) liveIds.add(ag.id);
+        else unnamedLive++;
+      }
     }
+    for (const ag of res.value?.agents ?? []) {
+      if (ag.state && !inactiveStates.has(ag.state)) {
+        if (ag.id) liveIds.add(ag.id);
+        else unnamedLive++;
+      }
+    }
+    return liveIds.size + unnamedLive;
   }
 
   async snapshot(): Promise<HideBridgeSnapshot> {
@@ -311,8 +400,8 @@ export class HideAdapter {
     const acc = await this.accessStatus(cwd);
     const liveAgentCount = await this.psCount(cwd);
 
-    // Also inspect whether pending external-access files exist in Hide state
-    const accessDir = join(this.config.hide.stateDir, "access");
+    // Also inspect whether pending external-access files exist in the external tool's home
+    const accessDir = join(this.toolHomeDir(), ".hide", "access");
     let effectiveState = acc.state;
     let effectiveReason = acc.reason;
     if (acc.state === "connected_act") {
@@ -370,43 +459,100 @@ export class HideAdapter {
     intent: string;
     kind: string;
     briefFile: string;
+    branch?: string;
+    worktreePath?: string | null;
   }): Promise<{ ok: boolean; agentId?: string; reason?: string }> {
-    const res = await this.runner.exec(
-      [
-        "agent",
-        "spawn",
-        "--name",
-        options.name,
-        "--intent",
-        options.intent,
-        "--kind",
-        options.kind,
-        "--repo",
-        options.repoPath,
-        "--brief-file",
-        options.briefFile,
-      ],
-      {
-        cwd: options.repoPath,
-        env: this.hideEnv(),
-        timeoutMs: 25_000,
-      },
-    );
-    try {
-      const parsed = JSON.parse(res.stdout) as {
-        ok?: boolean;
-        value?: { id?: string };
-        error?: { code?: string; message?: string };
-      };
-      if (parsed.ok) {
-        return { ok: true, agentId: parsed.value?.id };
+    const args = [
+      "agent",
+      "spawn",
+      "--name",
+      options.name,
+      "--intent",
+      options.intent,
+      "--kind",
+      options.kind,
+      "--repo",
+      options.repoPath,
+    ];
+    if (options.branch) {
+      args.push("--branch", options.branch);
+      if (options.worktreePath) {
+        args.push("--path", options.worktreePath);
       }
-      return { ok: false, reason: parsed.error?.code ?? parsed.error?.message ?? res.stdout.trim() };
-    } catch {
-      return {
-        ok: res.exitCode === 0,
-        reason: redactHideSecrets(res.stderr.trim() || res.stdout.trim()),
-      };
     }
+    args.push("--brief-file", options.briefFile, "--json");
+
+    const parsed = await this.execJson<{
+      id?: string;
+      spawn?: { id?: string; child?: string | null };
+    }>(args, options.repoPath, 25_000);
+    if (parsed.ok) {
+      const agentId = parsed.value?.spawn?.child || parsed.value?.spawn?.id || parsed.value?.id;
+      return { ok: true, agentId };
+    }
+    return { ok: false, reason: parsed.code ?? parsed.message };
+  }
+
+  async agentShow(agentIdOrIntent: string): Promise<{
+    ok: boolean;
+    activity?: "working" | "stopped" | "unknown";
+    lifecycle?: "running" | "asleep" | "closed" | "ended" | null;
+    waitingCause?: string | null;
+    resolvedId?: string;
+    reason?: string;
+  }> {
+    const cwd = this.pickRegisteredCwd();
+    if (!cwd) return { ok: false, reason: "checkout_not_registered" };
+    const res = await this.execJson<{
+      id?: string;
+      runtime?: string;
+      spawn?: { child?: string | null };
+      state?: {
+        activity?: "working" | "stopped" | "unknown";
+        lifecycle?: "running" | "asleep" | "closed" | "ended" | null;
+        waiting?: { cause?: string } | null;
+      };
+    }>(["agent", "show", agentIdOrIntent, "--json"], cwd);
+    if (!res.ok) return { ok: false, reason: res.code ?? res.message };
+    const resolvedId = res.value?.id ?? res.value?.spawn?.child ?? agentIdOrIntent;
+    const lifecycle =
+      res.value?.state?.lifecycle ??
+      (res.value?.runtime as "running" | "asleep" | "closed" | "ended" | undefined) ??
+      null;
+    return {
+      ok: true,
+      resolvedId,
+      activity: res.value?.state?.activity,
+      lifecycle,
+      waitingCause: res.value?.state?.waiting?.cause ?? null,
+    };
+  }
+
+  async agentRead(agentId: string, lines = 120): Promise<{ ok: boolean; text: string; reason?: string }> {
+    const cwd = this.pickRegisteredCwd();
+    if (!cwd) return { ok: false, text: "", reason: "checkout_not_registered" };
+    const res = await this.execJson<{ text?: string }>(
+      ["agent", "read", agentId, "--lines", String(lines), "--json"],
+      cwd,
+    );
+    if (!res.ok) return { ok: false, text: "", reason: res.code ?? res.message };
+    return { ok: true, text: res.value?.text ?? "" };
+  }
+
+  async agentEnd(agentId: string): Promise<{ ok: boolean; reason?: string }> {
+    const cwd = this.pickRegisteredCwd();
+    if (!cwd) return { ok: false, reason: "checkout_not_registered" };
+    const res = await this.execJson(["agent", "end", agentId, "--json"], cwd);
+    return res.ok ? { ok: true } : { ok: false, reason: res.code ?? res.message };
+  }
+
+  async addMemory(repoCwd: string, text: string): Promise<{ ok: boolean; detail: string }> {
+    const res = await this.execJson(["memory", "add", text], repoCwd);
+    return {
+      ok: res.ok,
+      detail: res.ok
+        ? (res.execRes.stdout || "added").trim().slice(0, 200)
+        : `${res.code ?? "error"}: ${res.message ?? ""}`.trim().slice(0, 200),
+    };
   }
 }

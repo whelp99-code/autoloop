@@ -15,7 +15,7 @@ import { runBacklogScan } from "./tracks/backlog.ts";
 import { findRepoConfig, runGitHubScan } from "./tracks/github.ts";
 import { synthesizeCompletedGoals } from "./tracks/goal.ts";
 import { runHealthSweep } from "./tracks/health.ts";
-import type { AutoloopConfig, ExecutionBackend, TickSummary, WorkItem } from "./types.ts";
+import type { AutoloopConfig, ExecutionBackend, TickSummary, WorkItem, WorkRun } from "./types.ts";
 
 export interface OrchestratorDeps {
   config: AutoloopConfig;
@@ -130,6 +130,96 @@ export class AutoloopOrchestrator {
     return destPath;
   }
 
+  private async finalizeRunOutcome(params: {
+    run: WorkRun;
+    item: WorkItem;
+    outcome: "completed" | "blocked" | "failed";
+    summary: string;
+    excerpt: string;
+    exitCode: number;
+    evidencePath: string | null;
+    now: number;
+    hideConnectedAct: boolean;
+  }): Promise<{ completed: number; failed: number; blocked: number }> {
+    const { run, item, outcome, summary, excerpt, exitCode, evidencePath, now, hideConnectedAct } = params;
+    await this.pruneCleanWorktree(item, run.worktreePath, item.branchName);
+
+    if (outcome === "failed" && item.attempts < item.maxAttempts) {
+      const retryAt = now + Math.min(300_000, 30_000 * item.attempts);
+      this.deps.store.updateRun(run.runId, {
+        status: "failed",
+        exitCode,
+        endedAt: now,
+        outputExcerpt: excerpt,
+        errorMessage: summary,
+      });
+      this.deps.store.finishWorkItem(
+        item.id,
+        "queued",
+        { summary: `${summary} (retrying)`, evidencePath, nextRetryAt: retryAt },
+        now,
+      );
+      return { completed: 0, failed: 1, blocked: 0 };
+    }
+
+    this.deps.store.updateRun(run.runId, {
+      status: outcome,
+      exitCode,
+      endedAt: now,
+      outputExcerpt: excerpt,
+    });
+    this.deps.store.finishWorkItem(
+      item.id,
+      outcome,
+      { summary, evidencePath },
+      now,
+    );
+
+    if (outcome === "completed") {
+      this.moveBacklogFile(item, "doneDir");
+    } else {
+      this.moveBacklogFile(item, "blockedDir");
+    }
+
+    if (item.kind !== "goal") {
+      const raw = appendRawRecord(
+        this.deps.config,
+        this.deps.store,
+        {
+          itemId: item.id,
+          runId: run.runId,
+          track: item.track,
+          eventKind: `run.${outcome}`,
+          payload: {
+            summary,
+            evidencePath,
+            excerpt: excerpt.slice(-600),
+          },
+        },
+        now,
+      );
+      const note = distillKnowledgeFromItem(
+        this.deps.config,
+        this.deps.store,
+        item,
+        {
+          outcome,
+          summary,
+          detailsText: excerpt,
+          rawFilePath: raw.filePath,
+        },
+        now,
+      );
+      await maybeSyncKnowledgeToHideMemory(this.deps.config, this.deps.hide, hideConnectedAct, note);
+    }
+
+    return {
+      completed: outcome === "completed" ? 1 : 0,
+      failed: outcome === "failed" ? 1 : 0,
+      blocked: outcome === "blocked" ? 1 : 0,
+    };
+  }
+
   async reconcileActiveRuns(now = Date.now(), hideConnectedAct = false): Promise<{
     reconciled: number;
     completed: number;
@@ -145,6 +235,54 @@ export class AutoloopOrchestrator {
     for (const run of active) {
       const item = this.deps.store.getWorkItem(run.workItemId);
       if (!item) continue;
+
+      if (run.backend === "hide" && run.hideAgentId) {
+        const shown = await this.deps.hide.agentShow(run.hideAgentId);
+        if (!shown.ok) {
+          continue;
+        }
+        const isTerminal =
+          shown.lifecycle === "ended" ||
+          shown.lifecycle === "closed" ||
+          (shown.activity === "stopped" && now - run.startedAt >= 3000) ||
+          Boolean(shown.waitingCause && now - run.startedAt >= 3000);
+        if (!isTerminal) {
+          continue;
+        }
+        const resolvedId = shown.resolvedId ?? run.hideAgentId;
+        const readOut = await this.deps.hide.agentRead(resolvedId, 160);
+        const excerpt = readOut.text.slice(-1500);
+        if (shown.lifecycle === "running" || shown.lifecycle === "asleep") {
+          await this.deps.hide.agentEnd(resolvedId);
+        }
+        const outcome: "completed" | "blocked" | "failed" = shown.waitingCause ? "blocked" : "completed";
+        const summary = shown.waitingCause
+          ? `Hide agent waiting (${shown.waitingCause})`
+          : `Finished via Hide (${run.workerName})`;
+        if (run.receiptPath) {
+          writeFileSync(
+            run.receiptPath,
+            `# Hide Worker Receipt\n- Item: ${item.title}\n- Agent: ${resolvedId}\n- Outcome: ${outcome}\n\n\`\`\`\n${excerpt}\n\`\`\`\n`,
+            "utf-8",
+          );
+        }
+        const counts = await this.finalizeRunOutcome({
+          run,
+          item,
+          outcome,
+          summary,
+          excerpt,
+          exitCode: outcome === "completed" ? 0 : 1,
+          evidencePath: run.receiptPath,
+          now,
+          hideConnectedAct,
+        });
+        reconciled++;
+        completed += counts.completed;
+        failed += counts.failed;
+        blocked += counts.blocked;
+        continue;
+      }
 
       if (run.backend === "hc" && run.terminalId) {
         const term = await this.deps.hc.get(run.terminalId);
@@ -216,82 +354,21 @@ export class AutoloopOrchestrator {
         const evidencePath = mdCandidate && existsSync(mdCandidate) ? mdCandidate : run.receiptPath;
 
         await this.deps.hc.remove(run.terminalId);
-        await this.pruneCleanWorktree(item, run.worktreePath, item.branchName);
-
-        if (outcome === "failed" && item.attempts < item.maxAttempts) {
-          const retryAt = now + Math.min(300_000, 30_000 * item.attempts);
-          this.deps.store.updateRun(run.runId, {
-            status: "failed",
-            exitCode: term.exit_code ?? 1,
-            endedAt: now,
-            outputExcerpt: excerpt,
-            errorMessage: summary,
-          });
-          this.deps.store.finishWorkItem(
-            item.id,
-            "queued",
-            { summary: `${summary} (retrying)`, evidencePath, nextRetryAt: retryAt },
-            now,
-          );
-          reconciled++;
-          failed++;
-        } else {
-          this.deps.store.updateRun(run.runId, {
-            status: outcome,
-            exitCode: term.exit_code ?? 0,
-            endedAt: now,
-            outputExcerpt: excerpt,
-          });
-          this.deps.store.finishWorkItem(
-            item.id,
-            outcome,
-            { summary, evidencePath },
-            now,
-          );
-          reconciled++;
-          if (outcome === "completed") {
-            this.moveBacklogFile(item, "doneDir");
-            completed++;
-          } else if (outcome === "blocked") {
-            this.moveBacklogFile(item, "blockedDir");
-            blocked++;
-          } else {
-            this.moveBacklogFile(item, "blockedDir");
-            failed++;
-          }
-
-          if (item.kind !== "goal") {
-            const raw = appendRawRecord(
-              this.deps.config,
-              this.deps.store,
-              {
-                itemId: item.id,
-                runId: run.runId,
-                track: item.track,
-                eventKind: `run.${outcome}`,
-                payload: {
-                  summary,
-                  evidencePath,
-                  excerpt: excerpt.slice(-600),
-                },
-              },
-              now,
-            );
-            const note = distillKnowledgeFromItem(
-              this.deps.config,
-              this.deps.store,
-              item,
-              {
-                outcome,
-                summary,
-                detailsText: excerpt,
-                rawFilePath: raw.filePath,
-              },
-              now,
-            );
-            await maybeSyncKnowledgeToHideMemory(this.deps.config, this.deps.hide, hideConnectedAct, note);
-          }
-        }
+        const counts = await this.finalizeRunOutcome({
+          run,
+          item,
+          outcome,
+          summary,
+          excerpt,
+          exitCode: term.exit_code ?? (outcome === "completed" ? 0 : 1),
+          evidencePath,
+          now,
+          hideConnectedAct,
+        });
+        reconciled++;
+        completed += counts.completed;
+        failed += counts.failed;
+        blocked += counts.blocked;
       }
     }
 
@@ -367,22 +444,26 @@ export class AutoloopOrchestrator {
       }
 
       // Check whether Hide Act dispatch is explicitly requested & connected
+      const repoCfg = findRepoConfig(this.deps.config, leased.repo);
+      const hideRepoPath = repoCfg?.localPath ?? cwd;
       const prefersHide =
         this.deps.config.agentBackend.hidePreferredWhenConnected &&
         hideConnectedAct &&
         leased.payload.preferHide === true &&
-        this.deps.hide.pickRegisteredCwd(cwd) === cwd;
+        this.deps.hide.pickRegisteredCwd(hideRepoPath) === hideRepoPath;
 
       let backendUsed: ExecutionBackend = "hc";
       if (prefersHide) {
         const briefFile = join(receiptsDir, `${leased.id}-brief.md`);
         writeFileSync(briefFile, `${leased.title}\n\n${leased.description}\n`, "utf-8");
+        const spawnBranch = branchName ?? (existsSync(join(hideRepoPath, ".git")) ? `autoloop/${leased.id.slice(-8)}` : undefined);
         const spawn = await this.deps.hide.spawnAgent({
-          repoPath: cwd,
+          repoPath: hideRepoPath,
           name: workerName,
           intent: leased.id,
           kind: "claude",
           briefFile,
+          branch: spawnBranch,
         });
         if (spawn.ok) {
           backendUsed = "hide";

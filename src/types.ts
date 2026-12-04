@@ -74,6 +74,7 @@ export interface AutoloopConfig {
   hide: {
     bin: string;
     homeDir: string;
+    toolHomeDir?: string;
     stateDir: string;
     accessToolName: string;
     baseUrl: string;

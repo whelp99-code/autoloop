@@ -40,11 +40,11 @@ export const SEEDED_OPTION1_GAPS: UpsertGapInput[] = [
     severity: "high",
     title: "Split Hide state (`~/.hide` vs `hide-trial/home/.hide`) and global `~/.claude`/`~/.codex` hook injection",
     symptom:
-      "Default `hide` binary reads `~/.hide` (device-node only) unless `HOME=/home/jm/hide-trial/home` & `HIDE_STATE_DIR` are set, while `~/.claude/settings.json` & `~/.codex/hooks.json` hardcode `/home/jm/.hide/state` hooks for every CLI spawn.",
+      "Default `hide` binary reads `~/.hide` (device-node only) unless `HOME` & `HIDE_STATE_DIR` are set, while `~/.claude/settings.json` & `~/.codex/hooks.json` hardcode `/home/jm/.hide/state` hooks for every CLI spawn.",
     rootCause:
       "Host helper scripts mutate global user agent configs (`~/.claude/settings.json`, `~/.codex/hooks.json`) directly and `hide-trial` isolated itself via custom `HOME`.",
     option1Workaround:
-      "`HideAdapter` isolates `HOME`/`HIDE_STATE_DIR` strictly to Hide commands, while `hc` templates run headless/autonomous workers without colliding with Hide pane hooks.",
+      "`HideAdapter` passes an isolated `toolHomeDir` (`HOME`) distinct from `hided`'s `stateDir` (`HIDE_STATE_DIR`) and strips inherited `HIDE_PANE_ID`, while `hc` templates run headless workers without colliding with Hide pane hooks.",
     option2Requirement:
       "Canonical XDG state location + per-worker hook/env sandboxing injected per spawned child session rather than mutating global user configs.",
     status: "mitigated",
@@ -113,16 +113,31 @@ export const SEEDED_OPTION1_GAPS: UpsertGapInput[] = [
     gapKey: "hide-access-request-requires-active-ui-client",
     category: "hide",
     severity: "high",
-    title: "`hide access request` fails (`hide_unavailable`) against headless `hided` even with UI `clients 1`",
+    title: "`hide access request` fails (`hide_unavailable`) when tool `HOME` matches `hided`'s `HOME`",
     symptom:
-      "`hide access request --name autoloop-bridge --no-wait --json` returned `hide_unavailable` in registered checkouts (`second-brain-app`, `total_management`) against headless `hided.service` (port 42561) both at `clients 0` and with Web UI open (`clients 1`) on `Settings > External tools`.",
+      "`hide access request --name autoloop-bridge --no-wait --json` returned `hide_unavailable` whenever `HOME=/home/jm/hide-trial/home` matched `HIDE_STATE_DIR`'s parent (`$HOME/.hide/state`), even with `hided` running.",
     rootCause:
-      "Hide external access handshake requires host desktop IPC / pane context rather than accepting CLI access requests against headless `hided.service` (`hide-trial`), whereas read/query CLI calls (`status`, `device list`, `ps`, `session list`, `memory search`) succeed directly.",
+      "In Hide `v1.2.10` (`access_cli::state_dir`), when `env.state_dir == default_state_dir(&env.home)`, Hide overrides `HIDE_STATE_DIR` with `/etc/passwd` `account_home()/.hide/state` (`/home/jm/.hide/state`), missing `hide-trial`'s `bootstrap-socket`.",
     option1Workaround:
-      "`autoloop-bridge` operates autonomously on `hc` (`herdr-core`) 24/7 with `HideAdapter` reading `hided` status/state snapshots (`hide memory` usable from registered checkouts where Memory is on) and enables Hide Act dispatch automatically if connected.",
+      "Configured dedicated `toolHomeDir` (`/home/jm/autoloop/state/hide-tool-home`) distinct from `hided`'s `HOME`; `hide access request` & Hide UI approval succeeded (`autoloop-bridge` `c5b6cdef86f0115d` promoted to `Act`).",
     option2Requirement:
-      "Support headless/offline service registration in the core daemon without requiring an open desktop Electron host or browser click.",
-    status: "open",
+      "Never ignore explicit `HIDE_STATE_DIR` when `HOME == hided` home, and support headless capability token registration without UI click.",
+    status: "verified",
+  },
+  {
+    gapKey: "hide-external-tool-memory-requires-pane-agent",
+    category: "hide",
+    severity: "medium",
+    title: "`hide memory search/add` rejects authenticated `Act` external tools with `access_needs_agent`",
+    symptom:
+      "Running `hide memory search` / `hide memory add` as approved external tool `autoloop-bridge` (`level: act`) fails with `access_needs_agent` (`Only an agent in a Hide pane runs this`).",
+    rootCause:
+      "Hide intentionally restricts Project Memory mutations/reads to pane-bound agents rather than external tool credentials.",
+    option1Workaround:
+      "`autoloop` persists canonical knowledge in `state/autoloop.sqlite` FTS5 + `knowledge/*.md` and handles `access_needs_agent` non-fatally in `HideAdapter.addMemory()`.",
+    option2Requirement:
+      "Allow `Act`-scoped control-plane integrations to append and query Project Memory directly via API/CLI without spawning a pane agent solely for memory writes.",
+    status: "mitigated",
   },
   {
     gapKey: "ovis-herdr-legacy-bot-pane-coupling",

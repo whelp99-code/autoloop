@@ -21,6 +21,7 @@
   "hide": {
     "bin": "/home/jm/hide-trial/deb/opt/hide/resources/hide",
     "homeDir": "/home/jm/hide-trial/home",
+    "toolHomeDir": "/home/jm/autoloop/state/hide-tool-home",
     "stateDir": "/home/jm/hide-trial/home/.hide/state",
     "accessToolName": "autoloop-bridge",
     "baseUrl": "http://127.0.0.1:42561",

@@ -396,8 +396,9 @@ function cmdGap(argv: string[]): number {
       const rootCause = getFlagValue(argv, "--cause") ?? "";
       const workaround = getFlagValue(argv, "--workaround") ?? "";
       const req = getFlagValue(argv, "--v2") ?? "";
+      const status = getFlagValue(argv, "--status") as "open" | "mitigated" | "verified" | "deferred_to_v2" | null;
       if (!key || !title) {
-        console.error("Usage: gap add --key <k> --title <t> [--symptom ...] [--cause ...] [--workaround ...] [--v2 ...]");
+        console.error("Usage: gap add --key <k> --title <t> [--symptom ...] [--cause ...] [--workaround ...] [--v2 ...] [--status ...]");
         return 1;
       }
       const gap = ctx.store.upsertGap({
@@ -409,6 +410,7 @@ function cmdGap(argv: string[]): number {
         rootCause,
         option1Workaround: workaround,
         option2Requirement: req,
+        status: status ?? undefined,
       });
       writeImprovementsFile(ctx.store, ctx.config.workspaceRoot);
       console.log(JSON.stringify(gap, null, 2));

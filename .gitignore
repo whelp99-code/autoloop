@@ -8,6 +8,7 @@ state/latest-status.json
 state/latest-status.md
 state/doriterm-browser-profile/
 state/hide-browser-profile/
+state/hide-tool-home/
 knowledge/*.md
 backlog/inbox/*
 !backlog/inbox/.gitkeep

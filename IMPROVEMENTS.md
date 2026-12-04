@@ -2,25 +2,27 @@
 
 이 문서는 **1번 방식(Hide + Doriterm/`hc` 병렬 브릿지)**을 24시간 실제로 운영하면서 발견·누적되는 불편점, 구조적 한계, 우회 방식, 그리고 **2번 방식(두 앱 통합 신규 앱)** 개발 시 반드시 해결해야 할 요구사항을 자동 동기화합니다.
 
-- 마지막 동기화(KST): `2026-12-03 23:56:22 KST`
-- 총 등록 항목: **9건** (SQLite `improvement_gaps` 테이블과 자동 동기화)
+- 마지막 동기화(KST): `2026-12-04 09:44:00 KST`
+- 총 등록 항목: **11건** (SQLite `improvement_gaps` 테이블과 자동 동기화)
 
 | ID | 상태 | 심각도 | 분류 | 제목 | 발생 횟수 |
 | --- | --- | --- | --- | --- | ---: |
-| `GAP-001` | `mitigated` | `high` | `hide` | Hide headless external access requires manual UI approval (`Settings > External tools`) | 259 |
+| `GAP-001` | `mitigated` | `high` | `hide` | Hide headless external access requires manual UI approval (`Settings > External tools`) | 803 |
 | `GAP-002` | `mitigated` | `high` | `hide` | Hide CLI rejects non-registered orchestration folders (`checkout_not_registered`) | 1 |
-| `GAP-003` | `mitigated` | `high` | `hooks` | Split Hide state (`~/.hide` vs `hide-trial/home/.hide`) and global `~/.claude`/`~/.codex` hook injection | 1 |
+| `GAP-003` | `mitigated` | `high` | `hooks` | Split Hide state (`~/.hide` vs `hide-trial/home/.hide`) and global `~/.claude`/`~/.codex` hook injection | 2 |
 | `GAP-004` | `open` | `medium` | `bridge` | Three separate PTY supervisors (`herdr`, `herdr-core`/`hc`, `hide-holder`) coexist | 1 |
 | `GAP-005` | `mitigated` | `high` | `workflow` | Work queues fragmented across 5+ stores without unified scheduling or dedupe | 1 |
 | `GAP-006` | `verified` | `medium` | `hide` | Hide daemon defaults to 600s idle exit and `Restart=on-failure` | 1 |
 | `GAP-007` | `mitigated` | `low` | `hide` | Inconsistent `--json` flag support across Hide subcommands | 1 |
-| `GAP-008` | `open` | `high` | `hide` | `hide access request` fails (`hide_unavailable`) against headless `hided` even with UI `clients 1` | 2 |
+| `GAP-008` | `verified` | `high` | `hide` | `hide access request` fails (`hide_unavailable`) when tool `HOME` matches `hided`'s `HOME` | 3 |
 | `GAP-009` | `mitigated` | `medium` | `bridge` | Ovis (`herdr-web-ui` / `herdr` 0.9.5) bot guards are hardcoded to legacy `herdr` pane IDs | 1 |
+| `GAP-010` | `open` | `high` | `hc` | herdr-core (`hc`) socket unreachable during tick | 2 |
+| `GAP-011` | `mitigated` | `medium` | `hide` | `hide memory search/add` rejects authenticated `Act` external tools with `access_needs_agent` | 1 |
 
 ---
 
 ## GAP-001: Hide headless external access requires manual UI approval (`Settings > External tools`)
-- **Key**: `hide-external-access-ui-gate` · **Category**: `hide` · **Severity**: `high` · **Status**: `mitigated` · **Occurrences**: 259
+- **Key**: `hide-external-access-ui-gate` · **Category**: `hide` · **Severity**: `high` · **Status**: `mitigated` · **Occurrences**: 803
 - **Observed Symptom**: Current Hide external access state: not_connected (Run hide access request --name <name> first)
 - **Root Cause**: Hide requires interactive operator approval in Settings > External tools before allowing `act` commands from outside panes.
 - **Option 1 Workaround (현재 적용)**: Workers execute autonomously via `hc` (`herdr-core`); Hide dispatch automatically enables once `accessState === connected_act`.
@@ -34,10 +36,10 @@
 - **Option 2 Requirement (신규 통합 앱 필수 반영)**: Support explicit `--workspace` / `--project` flags and an orchestrator workspace scope decoupled from `cwd`.
 
 ## GAP-003: Split Hide state (`~/.hide` vs `hide-trial/home/.hide`) and global `~/.claude`/`~/.codex` hook injection
-- **Key**: `hide-trial-home-and-global-hooks-split` · **Category**: `hooks` · **Severity**: `high` · **Status**: `mitigated` · **Occurrences**: 1
-- **Observed Symptom**: Default `hide` binary reads `~/.hide` (device-node only) unless `HOME=/home/jm/hide-trial/home` & `HIDE_STATE_DIR` are set, while `~/.claude/settings.json` & `~/.codex/hooks.json` hardcode `/home/jm/.hide/state` hooks for every CLI spawn.
+- **Key**: `hide-trial-home-and-global-hooks-split` · **Category**: `hooks` · **Severity**: `high` · **Status**: `mitigated` · **Occurrences**: 2
+- **Observed Symptom**: Default `hide` binary reads `~/.hide` (device-node only) unless `HOME` & `HIDE_STATE_DIR` are set, while `~/.claude/settings.json` & `~/.codex/hooks.json` hardcode `/home/jm/.hide/state` hooks for every CLI spawn.
 - **Root Cause**: Host helper scripts mutate global user agent configs (`~/.claude/settings.json`, `~/.codex/hooks.json`) directly and `hide-trial` isolated itself via custom `HOME`.
-- **Option 1 Workaround (현재 적용)**: `HideAdapter` isolates `HOME`/`HIDE_STATE_DIR` strictly to Hide commands, while `hc` templates run headless/autonomous workers without colliding with Hide pane hooks.
+- **Option 1 Workaround (현재 적용)**: `HideAdapter` passes an isolated `toolHomeDir` (`HOME`) distinct from `hided`'s `stateDir` (`HIDE_STATE_DIR`) and strips inherited `HIDE_PANE_ID`, while `hc` templates run headless workers without colliding with Hide pane hooks.
 - **Option 2 Requirement (신규 통합 앱 필수 반영)**: Canonical XDG state location + per-worker hook/env sandboxing injected per spawned child session rather than mutating global user configs.
 
 ## GAP-004: Three separate PTY supervisors (`herdr`, `herdr-core`/`hc`, `hide-holder`) coexist
@@ -68,12 +70,12 @@
 - **Option 1 Workaround (현재 적용)**: `HideAdapter` uses curated safe subcommands (`status --json`, `access status --json`, `ps --all --json`) plus direct read-only inspection of `missions/index.json` and `core-state.json`.
 - **Option 2 Requirement (신규 통합 앱 필수 반영)**: Consistent OpenRPC / JSON-RPC daemon protocol (like `hc schema` OpenRPC 1.3.2) for every control-plane operation.
 
-## GAP-008: `hide access request` fails (`hide_unavailable`) against headless `hided` even with UI `clients 1`
-- **Key**: `hide-access-request-requires-active-ui-client` · **Category**: `hide` · **Severity**: `high` · **Status**: `open` · **Occurrences**: 2
-- **Observed Symptom**: `hide access request --name autoloop-bridge --no-wait --json` returned `hide_unavailable` in registered checkouts (`second-brain-app`, `total_management`) against headless `hided.service` (port 42561) both at `clients 0` and with Web UI open (`clients 1`) on `Settings > External tools`.
-- **Root Cause**: Hide external access handshake requires host desktop IPC / pane context rather than accepting CLI access requests against headless `hided.service` (`hide-trial`), whereas read/query CLI calls (`status`, `device list`, `ps`, `session list`, `memory search`) succeed directly.
-- **Option 1 Workaround (현재 적용)**: `autoloop-bridge` operates autonomously on `hc` (`herdr-core`) 24/7 with `HideAdapter` reading `hided` status/state snapshots (`hide memory` usable from registered checkouts where Memory is on) and enables Hide Act dispatch automatically if connected.
-- **Option 2 Requirement (신규 통합 앱 필수 반영)**: Support headless/offline service registration in the core daemon without requiring an open desktop Electron host or browser click.
+## GAP-008: `hide access request` fails (`hide_unavailable`) when tool `HOME` matches `hided`'s `HOME`
+- **Key**: `hide-access-request-requires-active-ui-client` · **Category**: `hide` · **Severity**: `high` · **Status**: `verified` · **Occurrences**: 3
+- **Observed Symptom**: `hide access request --name autoloop-bridge --no-wait --json` returned `hide_unavailable` whenever `HOME=/home/jm/hide-trial/home` matched `HIDE_STATE_DIR`'s parent (`$HOME/.hide/state`), even with `hided` running.
+- **Root Cause**: In Hide `v1.2.10` (`access_cli::state_dir`), when `env.state_dir == default_state_dir(&env.home)`, Hide overrides `HIDE_STATE_DIR` with `/etc/passwd` `account_home()/.hide/state` (`/home/jm/.hide/state`), missing `hide-trial`'s `bootstrap-socket`.
+- **Option 1 Workaround (현재 적용)**: Configured dedicated `toolHomeDir` (`/home/jm/autoloop/state/hide-tool-home`) distinct from `hided`'s `HOME`; `hide access request` & Hide UI approval succeeded (`autoloop-bridge` `c5b6cdef86f0115d` promoted to `Act`).
+- **Option 2 Requirement (신규 통합 앱 필수 반영)**: Never ignore explicit `HIDE_STATE_DIR` when `HOME == hided` home, and support headless capability token registration without UI click.
 
 ## GAP-009: Ovis (`herdr-web-ui` / `herdr` 0.9.5) bot guards are hardcoded to legacy `herdr` pane IDs
 - **Key**: `ovis-herdr-legacy-bot-pane-coupling` · **Category**: `bridge` · **Severity**: `medium` · **Status**: `mitigated` · **Occurrences**: 1
@@ -81,3 +83,17 @@
 - **Root Cause**: Existing bot watchdogs call `herdr pane list` / `herdr pane process-info` by pane ID rather than talking to a unified core daemon.
 - **Option 1 Workaround (현재 적용)**: `HerdrBridgeAdapter` bridges Ovis bot panes read-only into Track 3 health and offers explicit `--confirm` forwarding from Doriterm `autoloop-hub` while keeping legacy bots running safely in `herdr`.
 - **Option 2 Requirement (신규 통합 앱 필수 반영)**: Migrate legacy bot supervisors onto unified `herdr-core` session identities instead of UI pane coordinates.
+
+## GAP-010: herdr-core (`hc`) socket unreachable during tick
+- **Key**: `runtime-hc-core-unreachable` · **Category**: `hc` · **Severity**: `high` · **Status**: `open` · **Occurrences**: 2
+- **Observed Symptom**: UNIX socket hello check against `herdr-core` failed
+- **Root Cause**: `doriface-host` / `herdr-core` exited or socket path missing
+- **Option 1 Workaround (현재 적용)**: Track 3 restarts `doriface-host.service` within bounded budget and requeues pending leases.
+- **Option 2 Requirement (신규 통합 앱 필수 반영)**: Consolidated single core binary directly managed by systemd with readiness notification (`sd_notify`).
+
+## GAP-011: `hide memory search/add` rejects authenticated `Act` external tools with `access_needs_agent`
+- **Key**: `hide-external-tool-memory-requires-pane-agent` · **Category**: `hide` · **Severity**: `medium` · **Status**: `mitigated` · **Occurrences**: 1
+- **Observed Symptom**: Running `hide memory search` / `hide memory add` as approved external tool `autoloop-bridge` (`level: act`) fails with `access_needs_agent` (`Only an agent in a Hide pane runs this`).
+- **Root Cause**: Hide intentionally restricts Project Memory mutations/reads to pane-bound agents rather than external tool credentials.
+- **Option 1 Workaround (현재 적용)**: `autoloop` persists canonical knowledge in `state/autoloop.sqlite` FTS5 + `knowledge/*.md` and handles `access_needs_agent` non-fatally in `HideAdapter.addMemory()`.
+- **Option 2 Requirement (신규 통합 앱 필수 반영)**: Allow `Act`-scoped control-plane integrations to append and query Project Memory directly via API/CLI without spawning a pane agent solely for memory writes.

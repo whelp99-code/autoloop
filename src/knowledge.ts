@@ -162,26 +162,10 @@ export async function maybeSyncKnowledgeToHideMemory(
     return { synced: false, detail: "no registered checkout in Hide" };
   }
   const text = `[Autoloop Knowledge] (${note.topicKey}) ${note.summary}`;
-  const proc = Bun.spawn([config.hide.bin, "memory", "add", text], {
-    cwd,
-    env: {
-      ...process.env,
-      HOME: config.hide.homeDir,
-      HIDE_STATE_DIR: config.hide.stateDir,
-      HIDE_ACCESS: config.hide.accessToolName,
-      NO_COLOR: "1",
-    },
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const [stdout, stderr, code] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
+  const res = await hide.addMemory(cwd, text);
   return {
-    synced: code === 0,
-    detail: (stdout || stderr).trim().slice(0, 200),
+    synced: res.ok,
+    detail: res.detail,
   };
 }
 
