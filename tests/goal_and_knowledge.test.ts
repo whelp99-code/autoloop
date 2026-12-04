@@ -286,6 +286,26 @@ describe("Goal decomposition, DAG scheduling, RAW archive & Knowledge distillati
       const synced = syncTemplatesToHerdrCore(cfg.workspaceRoot, destTplDir);
       expect(synced).toContain("autoloop-hub.md");
       expect(existsSync(join(destTplDir, "autoloop-hub.md"))).toBe(true);
+
+      // Verify `ask --help` prints usage cleanly without enqueueing a goal, and `cancel` cancels active goals
+      const env = { ...process.env, AUTOLOOP_DB_PATH: cfg.dbPath, AUTOLOOP_STATE_DIR: cfg.stateDir };
+      const helpProc = Bun.spawnSync(["bun", "run", join(cfg.workspaceRoot, "src", "index.ts"), "ask", "--help"], {
+        cwd: cfg.workspaceRoot,
+        env,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(helpProc.exitCode).toBe(0);
+      expect(new TextDecoder().decode(helpProc.stdout)).toContain("Usage: ask");
+      expect(store.listWorkItems({ track: "goal" }).filter((it) => it.title.includes("--help")).length).toBe(0);
+
+      const cancelProc = Bun.spawnSync(
+        ["bun", "run", join(cfg.workspaceRoot, "src", "index.ts"), "cancel", goal.parent.id, "--reason", "test cancel"],
+        { cwd: cfg.workspaceRoot, env, stdout: "pipe", stderr: "pipe" },
+      );
+      expect(cancelProc.exitCode).toBe(0);
+      expect(store.getWorkItem(goal.parent.id)?.state).toBe("cancelled");
+      expect(store.getWorkItem(goal.steps[0].id)?.state).toBe("cancelled");
     } finally {
       store.close();
       rmSync(tmpBase, { recursive: true, force: true });

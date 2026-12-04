@@ -205,6 +205,23 @@ async function cmdSetupDoriterm(argv: string[]): Promise<number> {
 }
 
 async function cmdAsk(argv: string[]): Promise<number> {
+  if (argv.includes("--help") || argv.includes("-h")) {
+    console.log(
+      [
+        'Usage: ask "<natural language task>" [options]',
+        "",
+        "Options:",
+        "  --repo <owner/repo>  Target GitHub repository",
+        "  --cwd <dir>          Explicit working directory",
+        "  --title <text>       Custom goal title",
+        "  --sync               Drive DAG steps until completion and print JSON report",
+        "  --no-ai              Use fallback 3-step DAG instead of AI planner",
+        "  -h, --help           Show this help message without enqueueing a goal",
+      ].join("\n"),
+    );
+    return 0;
+  }
+
   const ctx = buildContext();
   try {
     const repo = getFlagValue(argv, "--repo") ?? null;
@@ -352,6 +369,36 @@ function cmdKnowledge(argv: string[]): number {
   }
 }
 
+async function cmdCancel(argv: string[]): Promise<number> {
+  if (argv.includes("--help") || argv.includes("-h") || !argv[0]) {
+    console.log('Usage: cancel <workItemId> [--reason "<text>"]');
+    return argv[0] ? 0 : 1;
+  }
+  const itemId = argv[0];
+  const reason = getFlagValue(argv.slice(1), "--reason") ?? "Cancelled by operator/hub CLI";
+  const ctx = buildContext();
+  try {
+    const item = ctx.store.getWorkItem(itemId);
+    if (!item) {
+      console.error(`WorkItem not found: ${itemId}`);
+      return 1;
+    }
+    const cancelledIds: string[] = [];
+    const targets = [item, ...ctx.store.listChildren(item.id)];
+    const terminalStates = new Set(["completed", "failed", "blocked", "cancelled"]);
+    for (const target of targets) {
+      if (!terminalStates.has(target.state)) {
+        ctx.store.finishWorkItem(target.id, "cancelled", { summary: reason });
+        cancelledIds.push(target.id);
+      }
+    }
+    console.log(JSON.stringify({ ok: true, cancelledIds }, null, 2));
+    return 0;
+  } finally {
+    ctx.store.close();
+  }
+}
+
 async function cmdLogTurn(argv: string[]): Promise<number> {
   const ctx = buildContext();
   try {
@@ -474,6 +521,8 @@ async function main(): Promise<number> {
       return cmdSetupDoriterm(rest);
     case "ask":
       return cmdAsk(rest);
+    case "cancel":
+      return cmdCancel(rest);
     case "ovis":
       return cmdOvis(rest);
     case "hub":
@@ -499,6 +548,7 @@ async function main(): Promise<number> {
           "  tick [--force-github]        Execute one complete reconciliation + scan + dispatch tick",
           "  doctor                       Check hc, hub, Hide, Ovis panes, and health probes",
           "  ask \"<goal>\" [--sync]        Decompose natural-language goal, execute, synthesize report & knowledge",
+          "  cancel <id> [--reason <r>]   Cancel a queued/running goal or work item cleanly",
           "  hub status|ensure|read|send  Manage persistent autoloop-hub entry point in Doriterm (hc)",
           "  ovis status|read|send        Bridge to existing Ovis (herdr) workspaces & bots safely",
           "  knowledge list|search|rebuild  Query distilled knowledge cards from RAW runs",
