@@ -426,7 +426,7 @@ export async function runGitHubScan(
             {
               dedupeKey: retryableDedupeKey(
                 store,
-                `gh:pr_inspect:${repoCfg.repo}#${pr.number}:${pr.headRefOid.slice(0, 12)}`,
+                `gh:pr_inspect:${repoCfg.repo}#${pr.number}:${pr.headRefOid.slice(0, 12)}:${(readiness?.mergeStateStatus ?? "unknown").toLowerCase()}`,
                 now,
                 retryCooldownMs,
               ),

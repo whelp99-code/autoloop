@@ -1215,6 +1215,11 @@ describe("Autonomous issue/PR routing with owner boundaries", () => {
       store.setCursor("gh:ai_block:whelp99-code/demo#140", { headRefOid: head, reason: "third reason" }, 1_400_000);
       await runGitHubScan(cfg, store, gh, 1_500_000, true);
       expect(fixes().length).toBe(2);
+
+      store.setCursor("gh:ai_block:whelp99-code/demo#140", { headRefOid: "older", reason: "stale" }, 1_600_000);
+      await runGitHubScan(cfg, store, gh, 1_700_000, true);
+      const inspects = store.listWorkItems({ track: "github", limit: 50 }).filter((i) => i.kind === "pr_inspect");
+      expect(inspects.map((i) => i.dedupeKey)).toEqual([`gh:pr_inspect:whelp99-code/demo#140:${head.slice(0, 12)}:clean`]);
     } finally {
       store.close();
       rmSync(tmpRepo, { recursive: true, force: true });
