@@ -114,6 +114,9 @@ export interface AutoloopConfig {
     hideMissionForPrFix?: boolean;
     hideConductorKind?: "codex" | "claude";
     maxAutoFixRoundsPerPr?: number;
+    autoImplementIssues?: boolean;
+    promoteSafeDrafts?: boolean;
+    failedRetryCooldownHours?: number;
     repos: RepoConfig[];
   };
   backlog: {

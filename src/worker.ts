@@ -6,8 +6,9 @@ import { redactHideSecrets } from "./adapters/hide.ts";
 import { runAiCliPrompt, stripOmoBalanceBanner } from "./ai.ts";
 import { loadConfig } from "./config.ts";
 import { appendRawRecord, buildKnowledgeContextSnippet, truncateExcerpt } from "./knowledge.ts";
+import { dependencyInstallCommand, pathWithRepoNode } from "./node-runtime.ts";
 import { AutoloopStore } from "./store.ts";
-import { evaluatePrAutoMergeEligibility } from "./tracks/github.ts";
+import { chunkPrDiff, detectPrHoldReason, evaluatePrAutoMergeEligibility } from "./tracks/github.ts";
 
 interface CliArgs {
   itemId: string;
@@ -43,6 +44,7 @@ async function execShell(
   command: string,
   cwd: string,
   timeoutMs = 180_000,
+  maxStdout = 8000,
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
   const fastTmpDir =
     existsSync("/dev/shm") && (!process.env.TMPDIR || process.env.TMPDIR.includes(".bot-tmp"))
@@ -54,6 +56,7 @@ async function execShell(
       ...process.env,
       HOME: "/home/jm",
       NO_COLOR: "1",
+      PATH: pathWithRepoNode(cwd),
       ...(fastTmpDir ? { TMPDIR: fastTmpDir } : {}),
     },
     stdout: "pipe",
@@ -77,7 +80,7 @@ async function execShell(
   clearTimeout(timer);
   return {
     exitCode: timedOut ? 124 : exitCode,
-    stdout: stdout.slice(-8000),
+    stdout: stdout.slice(-maxStdout),
     stderr: (timedOut ? `${stderr}\n[timeout after ${timeoutMs}ms]` : stderr).slice(-4000),
   };
 }
@@ -274,8 +277,29 @@ async function runWorker(): Promise<number> {
         details.url = url;
       }
 
-      if (testCmd && existsSync(join(cwd, ".git"))) {
-        const testRes = await execShell(testCmd, cwd, 180_000);
+      const installCmd = testCmd && existsSync(join(cwd, ".git")) ? dependencyInstallCommand(cwd) : null;
+      let installFailed = false;
+      if (installCmd) {
+        const inst = await execShell(installCmd, cwd, 600_000);
+        installFailed = inst.exitCode !== 0;
+        details.installCommand = installCmd;
+        details.installExitCode = inst.exitCode;
+        sections.push(
+          `## Dependency Install (\`${installCmd}\`)`,
+          `- Exit code: \`${inst.exitCode}\``,
+          "```",
+          `${inst.stdout}\n${inst.stderr}`.trim().slice(-2000) || "(no output)",
+          "```",
+          "",
+        );
+      }
+
+      if (installFailed) {
+        outcome = "failed";
+        details.localVerifyPassed = false;
+        summary = `Dependency install failed (${installCmd}) on ${item.repo} ${item.targetRef}`;
+      } else if (testCmd && existsSync(join(cwd, ".git"))) {
+        const testRes = await execShell(testCmd, cwd, 900_000);
         details.testCommand = testCmd;
         details.testExitCode = testRes.exitCode;
         details.localVerifyPassed = testRes.exitCode === 0;
@@ -302,7 +326,37 @@ async function runWorker(): Promise<number> {
         summary = `Inspected ${item.repo ?? ""} ${item.targetRef ?? ""} (${item.kind})`;
       }
 
-      if (prNum && repo && config.github.autoMerge && outcome !== "failed") {
+      if (item.kind === "pr_promote" && prNum && repo && outcome !== "failed") {
+        const readiness = await new GhAdapter(config).inspectPrMergeReadiness(repo, prNum);
+        const blocker = !readiness.ok
+          ? `inspect failed: ${readiness.error ?? "unknown"}`
+          : !readiness.isDraft
+            ? null
+            : readiness.headRefOid !== item.headSha
+              ? "head moved since scan"
+              : (detectPrHoldReason(readiness) ??
+                (readiness.failingChecks.length > 0
+                  ? `failing checks: ${readiness.failingChecks.slice(0, 3).join(", ")}`
+                  : readiness.pendingChecks.length > 0
+                    ? "checks still pending"
+                    : null));
+        if (readiness.ok && !readiness.isDraft) {
+          summary = `PR #${prNum} is already ready; the merge gate handles it`;
+        } else if (blocker) {
+          outcome = blocker === "checks still pending" || blocker.startsWith("inspect failed") ? "failed" : "blocked";
+          summary = `Draft PR #${prNum} not promoted (${blocker})`;
+        } else {
+          const ready = await execShell(`${config.github.ghBin} pr ready ${prNum} -R ${repo}`, cwd, 25_000);
+          outcome = ready.exitCode === 0 ? "completed" : "failed";
+          summary =
+            ready.exitCode === 0
+              ? `Promoted draft PR #${prNum} to ready (no hold, checks green${testCmd ? ", local verify passed" : ""})`
+              : `gh pr ready failed (exit ${ready.exitCode}): ${ready.stderr.trim().slice(0, 160)}`;
+        }
+        sections.push("## Draft Promotion", `- ${summary}`, "");
+      }
+
+      if (prNum && repo && config.github.autoMerge && outcome !== "failed" && item.kind !== "pr_promote") {
         const gh = new GhAdapter(config);
         const readiness = await gh.inspectPrMergeReadiness(repo, prNum);
         const preGate = evaluatePrAutoMergeEligibility(readiness, {
@@ -328,34 +382,66 @@ async function runWorker(): Promise<number> {
             `${config.github.ghBin} pr view ${prNum} -R ${repo} --json number,title,body,baseRefName,headRefName,headRefOid,files,commits`,
             cwd,
             25_000,
+            60_000,
           );
+          const diffCap = 3_000_000;
           const prDiff = await execShell(
-            `${config.github.ghBin} pr diff ${prNum} -R ${repo} --exclude '*lock*' --exclude '*.lock' | head -c 20000`,
+            `${config.github.ghBin} pr diff ${prNum} -R ${repo}`,
             cwd,
-            25_000,
+            40_000,
+            diffCap + 1,
           );
-          const reviewPrompt = [
-            `IMPORTANT: ALL PR metadata and code diffs are ALREADY embedded below. Tools are DISABLED (--no-tools).`,
-            `Do NOT write any introductory sentence, plan, or explanation before your answer. Do NOT say "I'll inspect" or "Let me check".`,
-            `Task: Perform a strict fail-closed pre-merge review for ${repo} PR #${prNum} (${readiness.headRefName} -> ${readiness.baseRefName}, head ${readiness.headRefOid}).`,
-            `Local test verification: ${testCmd ? `RAN (${testCmd}) -> PASSED` : "not configured (relying on GitHub CI checks passing cleanly + diff inspection)"}.`,
-            "Verify against ALL 3 rules:",
-            "1. Bugs, logic errors, regressions, broken error handling, type errors, or security issues in the code/lockfile metadata.",
-            "2. Unintended out-of-scope edits or hardcoded secrets/tokens/credentials.",
-            `3. Explicit draft/WIP/test holds or do-not-merge instructions targeting the actual base branch (${readiness.baseRefName}). Note: 'do not merge into master' does NOT block merging into '${readiness.baseRefName}' when baseRefName != 'master'.`,
-            `PR Metadata:\n${prDetail.stdout.trim() || prDetail.stderr.trim()}`,
-            `PR Code Diff (lockfiles summarized in Metadata; up to 20KB):\n${prDiff.stdout.trim() || "(no non-lock code diff)"}`,
-            'Respond IMMEDIATELY with ONLY:\n{"verdict":"PASS"|"BLOCK","reason":"concise 1-sentence reason"}\nAUTOLOOP_VERIFY: PASS|BLOCK',
-          ].join("\n\n");
-
-          const aiRes = await runAiCliPrompt(config.hub.plannerBin, reviewPrompt, config.workspaceRoot, {
-            allowTools: false,
-            timeoutMs: 90_000,
-          });
-          const cleanOut = sanitizeWorkerOutput(aiRes.stdout);
-          const parsed = aiRes.ok
-            ? parseAiReviewVerdict(cleanOut)
-            : { verdict: "BLOCK" as const, reason: `AI reviewer failed (exit ${aiRes.exitCode})` };
+          const metadata = (prDetail.stdout.trim() || prDetail.stderr.trim()).slice(0, 8000);
+          const split =
+            prDiff.exitCode !== 0
+              ? { ok: false as const, reason: `gh pr diff failed (exit ${prDiff.exitCode})` }
+              : prDiff.stdout.length > diffCap
+                ? { ok: false as const, reason: `diff is larger than ${diffCap} bytes` }
+                : chunkPrDiff(prDiff.stdout.trim() ? prDiff.stdout : "");
+          const chunks = split.ok ? (split.chunks.length > 0 ? split.chunks : [{ files: [], text: "" }]) : [];
+          const verdicts: Array<{ verdict: "PASS" | "BLOCK"; reason: string }> = split.ok
+            ? []
+            : [{ verdict: "BLOCK", reason: `AI review not possible: ${split.reason}` }];
+          const outputs: string[] = [];
+          for (const [index, chunk] of chunks.entries()) {
+            const reviewPrompt = [
+              `IMPORTANT: ALL PR metadata and code diffs are ALREADY embedded below. Tools are DISABLED (--no-tools).`,
+              `Do NOT write any introductory sentence, plan, or explanation before your answer. Do NOT say "I'll inspect" or "Let me check".`,
+              `Task: Perform a strict fail-closed pre-merge review for ${repo} PR #${prNum} (${readiness.headRefName} -> ${readiness.baseRefName}, head ${readiness.headRefOid}).`,
+              `Local test verification: ${testCmd ? `RAN (${testCmd}) -> PASSED` : "not configured (relying on GitHub CI checks passing cleanly + diff inspection)"}.`,
+              "Verify against ALL 3 rules:",
+              "1. Bugs, logic errors, regressions, broken error handling, type errors, or security issues in the code/lockfile metadata.",
+              "2. Unintended out-of-scope edits or hardcoded secrets/tokens/credentials.",
+              `3. Explicit draft/WIP/test holds or do-not-merge instructions targeting the actual base branch (${readiness.baseRefName}). Note: 'do not merge into master' does NOT block merging into '${readiness.baseRefName}' when baseRefName != 'master'.`,
+              `PR Metadata:\n${metadata}`,
+              chunks.length > 1
+                ? `Review chunk ${index + 1} of ${chunks.length}. It contains the COMPLETE diffs of: ${chunk.files.join(", ")}. The other files listed in Metadata are reviewed in separate calls with their complete diffs; do not block because they are absent from this chunk.`
+                : "This is the complete non-lock diff of the PR.",
+              `PR Code Diff:\n${chunk.text.trim() || "(no non-lock code diff)"}`,
+              'Respond IMMEDIATELY with ONLY:\n{"verdict":"PASS"|"BLOCK","reason":"concise 1-sentence reason"}\nAUTOLOOP_VERIFY: PASS|BLOCK',
+            ].join("\n\n");
+            const aiRes = await runAiCliPrompt(config.hub.plannerBin, reviewPrompt, config.workspaceRoot, {
+              allowTools: false,
+              timeoutMs: 90_000,
+            });
+            const chunkOut = sanitizeWorkerOutput(aiRes.stdout);
+            outputs.push(chunkOut.slice(-1500) || sanitizeWorkerOutput(aiRes.stderr).slice(-800));
+            const chunkVerdict = aiRes.ok
+              ? parseAiReviewVerdict(chunkOut)
+              : { verdict: "BLOCK" as const, reason: `AI reviewer failed (exit ${aiRes.exitCode})` };
+            verdicts.push(
+              chunks.length > 1 ? { ...chunkVerdict, reason: `chunk ${index + 1}/${chunks.length}: ${chunkVerdict.reason}` } : chunkVerdict,
+            );
+            if (chunkVerdict.verdict === "BLOCK") break;
+          }
+          const blocked = verdicts.find((v) => v.verdict === "BLOCK");
+          const parsed = blocked ?? {
+            verdict: "PASS" as const,
+            reason: chunks.length > 1 ? `all ${chunks.length} diff chunks passed review` : verdicts[0].reason,
+          };
+          const cleanOut = outputs.join("\n---\n");
+          const aiRes = { exitCode: blocked && /AI reviewer failed/.test(blocked.reason) ? 1 : 0, stderr: "" };
+          details.aiReviewChunks = chunks.length;
           details.aiReviewVerdict = parsed.verdict;
           details.aiReviewReason = parsed.reason;
           sections.push(

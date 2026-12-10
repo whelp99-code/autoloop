@@ -7,6 +7,7 @@ import type { HideAdapter } from "./adapters/hide.ts";
 import type { SlackReadAdapter } from "./adapters/slack.ts";
 import type { SystemdHealthAdapter } from "./adapters/systemd.ts";
 import { ensureHubSession } from "./hub.ts";
+import { repoNodeBinDir } from "./node-runtime.ts";
 import { recordBridgeRuntimeGaps, seedInitialGaps, writeImprovementsFile } from "./improvements.ts";
 import { appendRawRecord, distillKnowledgeFromItem, maybeSyncKnowledgeToHideMemory } from "./knowledge.ts";
 import { writeStatusReport } from "./report.ts";
@@ -107,10 +108,56 @@ function buildHideConductorBrief(
     "## Strict Fail-Closed Safety Rules",
     "- NEVER force-push, rebase shared PR history, push to base branch, or use `gh pr merge --admin`.",
     "- NEVER remove or override explicit hold directives (`Draft:`, `WIP:`, `[시험]`, `병합 금지`, `## HOLD`, `Do not ready, merge, deploy`). If a hold exists, leave the PR unmerged and close with `AUTOLOOP_VERIFY: BLOCK - explicit hold`.",
+    "- Merge authority: for autoloop-registered repos the owner approved autoloop's fail-closed gate as the merge path (2026-12-06, reaffirmed 2026-12-11). A Cursor ACCEPT is NOT required; do not block for its absence.",
+    "- When the trigger is an AI review block, treat its sentence as a defect report: fix exactly the defects it names on the PR branch, verify, push, and emit `AUTOLOOP_VERIFY: PASS` so autoloop re-reviews the complete diff. Block only if the named defect is wrong or cannot be fixed without an owner decision.",
     config.github.autoMerge
       ? `- Merge rule: In Path A (\`scope='merge'\`), merge ONLY when PR is OPEN/non-Draft/CLEAN, 0 unresolved threads, 0 failing/pending checks, Codex unresolved=false, cross-review PASS, and NO hold exists using \`gh pr merge ${prNum} -R ${repo} --squash --match-head-commit <newSha>\`. In Path B (after pushing a new commit while GitHub CI is pending/re-running), do NOT bypass CI — emit \`AUTOLOOP_VERIFY: PASS\` so autoloop awaits CI completion and performs final verification + squash merge.`
       : `- Do NOT run \`gh pr merge\` because autoMerge is disabled; leave PR ready and verified.`,
     `- Final output line MUST be either \`AUTOLOOP_VERIFY: PASS - <summary>\` or \`AUTOLOOP_VERIFY: BLOCK - <reason>\`.`,
+  ].join("\n");
+}
+
+function buildHideIssueBrief(item: WorkItem, repoCfg: RepoConfig | null, config: AutoloopConfig): string {
+  const repo = item.repo ?? "unknown-repo";
+  const issueNum = typeof item.payload.issueNumber === "number" ? item.payload.issueNumber : 0;
+  const issueTitle = typeof item.payload.issueTitle === "string" ? item.payload.issueTitle : item.title;
+  const branch = typeof item.payload.branchName === "string" ? item.payload.branchName : `autoloop/issue-${issueNum}`;
+  const base = typeof item.payload.baseRefName === "string" ? item.payload.baseRefName : repoCfg?.defaultBranch || "main";
+  const testCommand = repoCfg?.testCommand || "";
+  const nodeBin = repoCfg?.localPath ? repoNodeBinDir(repoCfg.localPath) : null;
+  const pushRule = config.github.autoPush
+    ? `Push ONLY the new branch with a normal push (\`git push -u origin ${branch}\`). NEVER --force/--force-with-lease, NEVER rebase, NEVER push to '${base}'.`
+    : "autoPush=false: keep the commit local, do not push, and emit `AUTOLOOP_VERIFY: BLOCK - autoPush disabled`.";
+
+  return [
+    `# Autoloop Issue Implementation Task: ${repo} #${issueNum}`,
+    `You run INSIDE a clean Hide worktree of '${repoCfg?.localPath ?? process.cwd()}'. Start immediately; do not ask for permission.`,
+    "",
+    "## Target Issue",
+    `- ${repo} #${issueNum}: ${issueTitle}`,
+    `- URL: ${String(item.payload.url ?? "")}`,
+    `- Read it fully first: \`gh issue view ${issueNum} -R ${repo} --comments\``,
+    "",
+    "## Workflow",
+    "1. `gh auth status` must pass; otherwise stop with BLOCK.",
+    `2. \`git fetch origin && git checkout -B ${branch} origin/${base}\` (if origin/${branch} already exists, continue from it with \`git checkout -B ${branch} origin/${branch}\`).`,
+    nodeBin ? `3. This repo pins Node: run \`export PATH=${nodeBin}:$PATH\` before any node/npm command.` : "3. Use the toolchain the repo declares.",
+    "4. Implement the smallest complete change that meets the issue's goal and acceptance criteria. Add or update tests where the repo keeps them.",
+    `5. Verify: ${testCommand || "run the repo's own test/lint/typecheck scripts for the touched area"}. Do not continue on a red result you caused.`,
+    `6. Commit on '${branch}' with a message that references #${issueNum}, then ${pushRule}`,
+    "7. Do NOT create PRs, comment, or close issues yourself (your GitHub token has no issue/PR write access). autoloop opens the PR from your pushed branch and posts to the issue from the marker lines below, then its fail-closed gate merges.",
+    "",
+    "## Stop instead of implementing when",
+    "- The work needs an owner decision: tax invoice issuance, payments or transfers, external mail/message sending, Notion or ledger writes, account/permission/key changes, production data deletion, production deploys or backups. Emit `AUTOLOOP_ISSUE_NOTE: <one line naming the decision needed>` then `AUTOLOOP_VERIFY: BLOCK - owner decision: <category>`.",
+    "- The issue is not code-actionable (investigation already answered, waiting on a person, external service setup). Emit `AUTOLOOP_ISSUE_NOTE: <one line of findings>` then `AUTOLOOP_VERIFY: BLOCK - not actionable: <reason>`.",
+    `- The issue is already resolved on ${base}: emit \`AUTOLOOP_ISSUE_RESOLVED: <one line of evidence: fixing PR/commit and the check you ran>\` then \`AUTOLOOP_VERIFY: PASS - already resolved\`.`,
+    "",
+    "## Final output (last lines, one line each)",
+    `- After a push: \`AUTOLOOP_PR_TITLE: <concise title>\`, \`AUTOLOOP_PR_SUMMARY: <what changed and how it was verified>\`, then \`AUTOLOOP_VERIFY: PASS - pushed ${branch}\`.`,
+    "- Otherwise the NOTE/RESOLVED line above, then the matching AUTOLOOP_VERIFY line.",
+    "",
+    "## Safety",
+    "- Never print or commit secrets, never touch other repos' checkouts, never restart services, never run `gh pr merge`.",
   ].join("\n");
 }
 
@@ -182,6 +229,61 @@ export class AutoloopOrchestrator {
       return { cwd: localRepo, worktreePath: null, branchName: null };
     }
     return { cwd: this.deps.config.workspaceRoot, worktreePath: null, branchName: null };
+  }
+
+  /**
+   * Hide workers hold a GitHub token without issue write access, so they only push the branch and report
+   * structured markers; the bridge (owner gh credential) opens the PR, comments and closes from those markers.
+   */
+  private async completeIssueImplementation(
+    item: WorkItem,
+    excerpt: string,
+    outcome: "completed" | "blocked" | "failed",
+    summary: string,
+  ): Promise<{ outcome: "completed" | "blocked" | "failed"; summary: string }> {
+    const repo = item.repo ?? "";
+    const issueNum = typeof item.payload.issueNumber === "number" ? item.payload.issueNumber : 0;
+    const branch = typeof item.payload.branchName === "string" ? item.payload.branchName : "";
+    const base = typeof item.payload.baseRefName === "string" ? item.payload.baseRefName : "main";
+    const issueTitle = typeof item.payload.issueTitle === "string" ? item.payload.issueTitle : item.title;
+    const marker = (name: string): string | null => {
+      const value = [...excerpt.matchAll(new RegExp(`${name}:\\s*([^\\n\\r]+)`, "g"))].slice(-1)[0]?.[1]?.trim();
+      return value && !value.startsWith("<") ? value : null;
+    };
+    if (!repo || !issueNum) return { outcome, summary };
+    const gh = this.deps.gh;
+
+    if (outcome === "blocked") {
+      const note = marker("AUTOLOOP_ISSUE_NOTE");
+      if (!note) return { outcome, summary };
+      const posted = await gh.commentIssue(repo, issueNum, `autoloop 자동 처리 보류: ${summary}\n\n${note}`);
+      return { outcome, summary: posted.ok ? `${summary} (issue note posted)` : `${summary} (issue note failed: ${posted.error})` };
+    }
+    if (outcome !== "completed") return { outcome, summary };
+
+    const resolved = marker("AUTOLOOP_ISSUE_RESOLVED");
+    if (resolved) {
+      const closed = await gh.closeIssueCompleted(repo, issueNum, `autoloop 확인: 이미 해결된 이슈입니다.\n\n${resolved}`);
+      return closed.ok
+        ? { outcome: "completed", summary: `Closed #${issueNum} as already resolved: ${resolved.slice(0, 120)}` }
+        : { outcome: "blocked", summary: `Already resolved but closing #${issueNum} failed: ${closed.error}` };
+    }
+
+    const ahead = branch ? await gh.branchAheadBy(repo, base, branch) : null;
+    if (!ahead) {
+      return { outcome: "blocked", summary: `Worker reported PASS but origin/${branch} has no commits ahead of ${base}` };
+    }
+    const prSummary = marker("AUTOLOOP_PR_SUMMARY") ?? "See commits on the branch.";
+    const title = marker("AUTOLOOP_PR_TITLE") ?? issueTitle;
+    const pr = await gh.createPr(repo, {
+      base,
+      head: branch,
+      title: `${title.slice(0, 100)} (#${issueNum})`,
+      body: `Closes #${issueNum}\n\n${prSummary}\n\nautoloop issue_implement ${item.id}. Merged only by the fail-closed gate (CI, Codex/AI review, head SHA match).`,
+    });
+    if (!pr.ok) return { outcome: "blocked", summary: `Branch ${branch} pushed but PR creation failed: ${pr.error}` };
+    await gh.commentIssue(repo, issueNum, `autoloop 자동 구현 PR: ${pr.url}`);
+    return { outcome: "completed", summary: `Opened PR #${pr.number} for #${issueNum} (${branch}, ${ahead} commit(s))` };
   }
 
   private async runGit(repoDir: string, args: string[]): Promise<{ exitCode: number; stdout: string; stderr: string }> {
@@ -621,7 +723,7 @@ export class AutoloopOrchestrator {
           const repoProject = findRepoConfig(this.deps.config, item.repo)?.localPath ?? run.cwd;
           const openMissions = this.deps.hide.hasOpenMissionForProject(repoProject);
           const elapsedMs = now - run.startedAt;
-          const hardTimeout = elapsedMs >= 45 * 60_000;
+          const hardTimeout = elapsedMs >= (item.kind === "issue_implement" ? 90 : 45) * 60_000;
           let hasVerifyMarker = false;
           if (!openMissions.open && (shown.activity === "stopped" || Boolean(shown.waitingCause)) && elapsedMs >= 15_000) {
             const peek = await this.deps.hide.agentRead(shown.resolvedId ?? run.hideAgentId, 160);
@@ -653,7 +755,7 @@ export class AutoloopOrchestrator {
         const resolvedId = shown.resolvedId ?? run.hideAgentId;
         const readOut =
           prefetchedText !== null ? { ok: true, text: prefetchedText } : await this.deps.hide.agentRead(resolvedId, 160);
-        const excerpt = readOut.text.slice(-1500);
+        const excerpt = readOut.text.slice(item.kind === "issue_implement" ? -4000 : -1500);
         if (shown.lifecycle === "running" || shown.lifecycle === "asleep") {
           await this.deps.hide.agentEnd(resolvedId);
         }
@@ -681,7 +783,7 @@ export class AutoloopOrchestrator {
             ? "completed"
             : explicitVerdict === "BLOCK"
               ? "blocked"
-              : shown.waitingCause
+              : shown.waitingCause || item.kind === "issue_implement"
                 ? "blocked"
                 : "completed";
         const summary =
@@ -694,20 +796,24 @@ export class AutoloopOrchestrator {
                 : isMissionConductor
                   ? `Hide Mission Conductor finished (${run.workerName})`
                   : `Finished via Hide (${run.workerName})`;
+        const settled =
+          item.kind === "issue_implement"
+            ? await this.completeIssueImplementation(item, excerpt, outcome, summary)
+            : { outcome, summary };
         if (run.receiptPath) {
           writeFileSync(
             run.receiptPath,
-            `# Hide Worker Receipt\n- Item: ${item.title}\n- Agent: ${resolvedId}\n- Outcome: ${outcome}\n\n\`\`\`\n${excerpt}\n\`\`\`\n`,
+            `# Hide Worker Receipt\n- Item: ${item.title}\n- Agent: ${resolvedId}\n- Outcome: ${settled.outcome}\n- Summary: ${settled.summary}\n\n\`\`\`\n${excerpt}\n\`\`\`\n`,
             "utf-8",
           );
         }
         const counts = await this.finalizeRunOutcome({
           run,
           item,
-          outcome,
-          summary,
+          outcome: settled.outcome,
+          summary: settled.summary,
           excerpt,
-          exitCode: outcome === "completed" ? 0 : 1,
+          exitCode: settled.outcome === "completed" ? 0 : 1,
           evidencePath: run.receiptPath,
           now,
           hideConnectedAct,
@@ -820,7 +926,7 @@ export class AutoloopOrchestrator {
     let dispatched = 0;
     let completedInline = 0;
 
-    for (let i = 0; i < availableSlots; i++) {
+    for (let leases = 0; dispatched < availableSlots && leases < 25; leases++) {
       const leased = this.deps.store.acquireNextQueuedItem(
         `autoloop-pid-${process.pid}`,
         this.deps.config.leaseSeconds,
@@ -834,7 +940,7 @@ export class AutoloopOrchestrator {
       const runId = `run_${crypto.randomUUID().slice(0, 12)}`;
       const receiptJsonPath = join(receiptsDir, `${leased.id}-${runId}.json`);
       const receiptMdPath = join(receiptsDir, `${leased.id}-${runId}.md`);
-      const workerName = `al-${leased.id.slice(-8)}`;
+      const workerName = `al-${leased.id.slice(-8)}-${runId.slice(-3)}`;
 
       if (this.deps.config.agentBackend.dryDispatch) {
         const { cwd, worktreePath, branchName } = await this.prepareExecutionCwd(leased);
@@ -914,7 +1020,12 @@ export class AutoloopOrchestrator {
           }
         }
 
-        const prTag = typeof leased.payload.prNumber === "number" ? `pr${leased.payload.prNumber}` : leased.id.slice(-6);
+        const prTag =
+          typeof leased.payload.prNumber === "number"
+            ? `pr${leased.payload.prNumber}`
+            : typeof leased.payload.issueNumber === "number"
+              ? `is${leased.payload.issueNumber}`
+              : leased.id.slice(-6);
         const baseHideName = isMissionConductor ? `al-c-${prTag}-${runId.slice(-4)}` : workerName;
         const liveAgents = await this.deps.hide.listLiveAgentNames(hideRepoPath);
         const spawnName = liveAgents.names.has(baseHideName)
@@ -923,7 +1034,9 @@ export class AutoloopOrchestrator {
 
         const briefFile = join(receiptsDir, `${leased.id}-brief.md`);
         const briefContent = isMissionConductor
-          ? buildHideConductorBrief(leased, repoCfg, this.deps.config)
+          ? leased.kind === "issue_implement"
+            ? buildHideIssueBrief(leased, repoCfg, this.deps.config)
+            : buildHideConductorBrief(leased, repoCfg, this.deps.config)
           : `${leased.title}\n\n${leased.description}\n`;
         writeFileSync(briefFile, briefContent, "utf-8");
 
@@ -986,6 +1099,16 @@ export class AutoloopOrchestrator {
           },
           now,
         );
+      }
+
+      if (leased.kind === "issue_implement") {
+        this.deps.store.requeueDeferredWorkItem(
+          leased.id,
+          now + 600_000,
+          "Deferred: issue implementation runs only through a connected Hide conductor",
+          now,
+        );
+        continue;
       }
 
       const { cwd, worktreePath, branchName } = await this.prepareExecutionCwd(leased);

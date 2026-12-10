@@ -92,6 +92,9 @@
     "hideMissionForPrFix": true,
     "hideConductorKind": "codex",
     "maxAutoFixRoundsPerPr": 2,
+    "autoImplementIssues": true,
+    "promoteSafeDrafts": true,
+    "failedRetryCooldownHours": 6,
     "repos": [
       {
         "repo": "whelp99-code/second-brain-app",
@@ -132,7 +135,7 @@
       {
         "repo": "whelp99-code/Orca-JARVIS",
         "localPath": "/home/jm/orca/projects/Orca-JARVIS",
-        "testCommand": "npm run verify",
+        "testCommand": "npm run runtime:check && npm run lint && npm run typecheck",
         "defaultBranch": "main"
       },
       {

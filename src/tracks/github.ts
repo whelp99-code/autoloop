@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import type { GhAdapter, GhPrSummary, PrMergeReadiness } from "../adapters/gh.ts";
 import type { AutoloopStore } from "../store.ts";
@@ -53,6 +54,104 @@ export function detectPrHoldReason(
     }
   }
   return null;
+}
+
+const OWNER_BOUNDARY_RULES: ReadonlyArray<{ category: string; pattern: RegExp }> = [
+  { category: "money_tax", pattern: /세금계산서|발행|issuance|bolta|볼타|세무|홈택스|hometax|결제|송금|payment|payout|원장|분개/i },
+  { category: "external_send", pattern: /mail\.send|send\s*mail|메일\s*발송|외부\s*발송|graphsendclient|카톡|kakao|\bsms\b|external\s*ai|외부\s*ai/i },
+  { category: "notion_write", pattern: /notion|노션/i },
+  { category: "access_control", pattern: /권한|permission|역할|\brole\b|계정|account|credential|자격\s*증명|secret|api\s*key|보기\s*키|키\s*발급|oauth/i },
+  { category: "production_ops", pattern: /운영\s*시작|operating\s*start|production|운영\s*db|backup|백업|deploy|배포|데이터\s*삭제|drop\s+table/i },
+];
+const OWNER_LABELS = new Set(["needs-owner", "owner-decision", "대표결정", "대표-결정"]);
+const DEFERRED_LABELS = new Set(["deferred", "wontfix", "on-hold", "hold", "보류"]);
+
+/** Category of an owner-only approval boundary named by a title or labels (money, sending, Notion, access, production), else null. */
+export function ownerBoundaryCategory(title: string, labels: readonly string[] = []): string | null {
+  const lowered = labels.map((l) => l.toLowerCase());
+  if (lowered.some((l) => OWNER_LABELS.has(l))) return "owner_label";
+  const text = [title, ...labels].join(" ");
+  return OWNER_BOUNDARY_RULES.find((rule) => rule.pattern.test(text))?.category ?? null;
+}
+
+export function isDeferredIssue(title: string, labels: readonly string[]): boolean {
+  return /\[\s*(?:deferred|보류)\s*\]/i.test(title) || labels.some((l) => DEFERRED_LABELS.has(l.toLowerCase()));
+}
+
+export function issueBranchName(issueNumber: number): string {
+  return `autoloop/issue-${issueNumber}`;
+}
+
+/**
+ * Split a unified PR diff into review chunks of whole files so an AI reviewer always sees complete file diffs.
+ * Fails closed when one file alone exceeds the chunk budget or the PR needs more than `maxChunks` reviews.
+ */
+export function chunkPrDiff(
+  diff: string,
+  maxBytes = 40_000,
+  maxChunks = 6,
+): { ok: true; chunks: Array<{ files: string[]; text: string }> } | { ok: false; reason: string } {
+  const parts = diff.split(/^(?=diff --git )/m).filter((p) => p.trim());
+  const chunks: Array<{ files: string[]; text: string }> = [];
+  for (const part of parts) {
+    const file = part.match(/^diff --git a\/(\S+)/)?.[1] ?? "unknown";
+    if (/(^|\/)[^/]*lock[^/]*$/i.test(file)) continue;
+    const size = Buffer.byteLength(part);
+    if (size > maxBytes) return { ok: false, reason: `diff for ${file} is ${size} bytes, over the ${maxBytes}-byte review budget` };
+    const last = chunks[chunks.length - 1];
+    if (last && Buffer.byteLength(last.text) + size <= maxBytes) {
+      last.files.push(file);
+      last.text += part;
+    } else {
+      chunks.push({ files: [file], text: part });
+    }
+  }
+  if (chunks.length > maxChunks) return { ok: false, reason: `diff needs ${chunks.length} review chunks (max ${maxChunks})` };
+  return { ok: true, chunks };
+}
+
+/** Dedupe key that opens a fresh retry round once the previous round failed and its cooldown passed. */
+export function retryableDedupeKey(
+  store: AutoloopStore,
+  baseKey: string,
+  now: number,
+  cooldownMs: number,
+  maxRetries = 3,
+): string {
+  let key = baseKey;
+  for (let round = 1; round <= maxRetries; round++) {
+    const existing = store.findByDedupeKey(key);
+    if (!existing || existing.state !== "failed" || now - existing.updatedAt < cooldownMs) return key;
+    key = `${baseKey}:retry${round}`;
+  }
+  return key;
+}
+
+function recordOwnerDecision(
+  store: AutoloopStore,
+  input: { dedupeKey: string; repo: string; targetRef: string; headSha?: string; title: string; url: string; category: string },
+  now: number,
+): void {
+  const res = store.enqueueWorkItem(
+    {
+      dedupeKey: input.dedupeKey,
+      track: "github",
+      kind: "owner_decision",
+      source: "github",
+      repo: input.repo,
+      targetRef: input.targetRef,
+      headSha: input.headSha,
+      title: `[대표 결정] ${input.repo} ${input.targetRef}: ${input.title.slice(0, 80)}`,
+      description: `${input.url}\nOwner approval boundary: ${input.category}. Autoloop does not implement, push or merge this item.`,
+      payload: { url: input.url, category: input.category },
+      priority: 30,
+      initialState: "blocked",
+    },
+    now,
+  );
+  if (res.created) {
+    store.finishWorkItem(res.item.id, "blocked", { summary: `Owner decision required (${input.category})` }, now);
+  }
 }
 
 /**
@@ -162,6 +261,7 @@ export async function runGitHubScan(
   let scannedRepos = 0;
   const errors: string[] = [];
   const cap = config.github.maxNewTasksPerScan;
+  const retryCooldownMs = (config.github.failedRetryCooldownHours ?? 6) * 3600_000;
 
   for (const repoCfg of config.github.repos) {
     if (enqueued >= cap) break;
@@ -174,6 +274,23 @@ export async function runGitHubScan(
     } else {
       for (const pr of prRes.items) {
         if (enqueued >= cap) break;
+        const prBoundary = ownerBoundaryCategory(pr.title);
+        if (prBoundary) {
+          recordOwnerDecision(
+            store,
+            {
+              dedupeKey: `gh:pr_owner:${repoCfg.repo}#${pr.number}:${pr.headRefOid.slice(0, 12)}`,
+              repo: repoCfg.repo,
+              targetRef: `pr#${pr.number}`,
+              headSha: pr.headRefOid,
+              title: pr.title,
+              url: pr.url,
+              category: prBoundary,
+            },
+            now,
+          );
+          continue;
+        }
         const failingChecks = summarizeFailingChecks(pr);
         const statuses = await gh.listCommitStatuses(repoCfg.repo, pr.headRefOid);
         for (const st of statuses) {
@@ -248,7 +365,14 @@ export async function runGitHubScan(
 
           const res = store.enqueueWorkItem(
             {
-              dedupeKey: `gh:pr_fix:${repoCfg.repo}#${pr.number}:${pr.headRefOid.slice(0, 12)}`,
+              dedupeKey: retryableDedupeKey(
+                store,
+                `gh:pr_fix:${repoCfg.repo}#${pr.number}:${pr.headRefOid.slice(0, 12)}${
+                  aiBlockedReason ? `:ai-${createHash("sha1").update(aiBlockedReason).digest("hex").slice(0, 8)}` : ""
+                }`,
+                now,
+                retryCooldownMs,
+              ),
               track: "github",
               kind: localAvailable ? "pr_fix" : "pr_inspect",
               source: "github",
@@ -300,7 +424,12 @@ export async function runGitHubScan(
         } else if (!pr.isDraft && pendingCount === 0) {
           const res = store.enqueueWorkItem(
             {
-              dedupeKey: `gh:pr_inspect:${repoCfg.repo}#${pr.number}:${pr.headRefOid.slice(0, 12)}`,
+              dedupeKey: retryableDedupeKey(
+                store,
+                `gh:pr_inspect:${repoCfg.repo}#${pr.number}:${pr.headRefOid.slice(0, 12)}`,
+                now,
+                retryCooldownMs,
+              ),
               track: "github",
               kind: "pr_inspect",
               source: "github",
@@ -329,6 +458,46 @@ export async function runGitHubScan(
                 preferHide: false,
               },
               priority: 55,
+            },
+            now,
+          );
+          if (res.created) enqueued++;
+        } else if (
+          pr.isDraft &&
+          config.github.promoteSafeDrafts &&
+          !detectPrHoldReason({ title: pr.title, body: "", baseRefName: pr.baseRefName, commentsText: [] })
+        ) {
+          const res = store.enqueueWorkItem(
+            {
+              dedupeKey: retryableDedupeKey(
+                store,
+                `gh:pr_promote:${repoCfg.repo}#${pr.number}:${pr.headRefOid.slice(0, 12)}`,
+                now,
+                retryCooldownMs,
+              ),
+              track: "github",
+              kind: "pr_promote",
+              source: "github",
+              repo: repoCfg.repo,
+              targetRef: `pr#${pr.number}`,
+              headSha: pr.headRefOid,
+              title: `[PR Promote] ${repoCfg.repo} #${pr.number}: ${pr.title.slice(0, 80)}`,
+              description: [
+                `PR: ${pr.url}`,
+                `Branch: ${pr.headRefName} -> ${pr.baseRefName} (head ${pr.headRefOid.slice(0, 10)})`,
+                "Draft without hold markers: verify locally and with CI, then mark ready so the fail-closed merge gate can take it.",
+              ].join("\n"),
+              payload: {
+                url: pr.url,
+                prNumber: pr.number,
+                headRefName: pr.headRefName,
+                baseRefName: pr.baseRefName,
+                headRefOid: pr.headRefOid,
+                localPath: localAvailable ? repoCfg.localPath : null,
+                testCommand: repoCfg.testCommand,
+                preferHide: false,
+              },
+              priority: 50,
             },
             now,
           );
@@ -382,32 +551,59 @@ export async function runGitHubScan(
     if (!issuesRes.ok) {
       errors.push(`${repoCfg.repo} issues: ${issuesRes.error}`);
     } else {
-      for (const issue of issuesRes.items.slice(0, 3)) {
+      const openPrBranches = prRes.ok ? new Set(prRes.items.map((pr) => pr.headRefName)) : null;
+      for (const issue of issuesRes.items) {
         if (enqueued >= cap) break;
         const labels = issue.labels.map((l) => l.name.toLowerCase());
+        if (isDeferredIssue(issue.title, labels)) continue;
+        const boundary = ownerBoundaryCategory(issue.title, labels);
+        if (boundary) {
+          recordOwnerDecision(
+            store,
+            {
+              dedupeKey: `gh:issue_owner:${repoCfg.repo}#${issue.number}`,
+              repo: repoCfg.repo,
+              targetRef: `issue#${issue.number}`,
+              title: issue.title,
+              url: issue.url,
+              category: boundary,
+            },
+            now,
+          );
+          continue;
+        }
+        const branchName = issueBranchName(issue.number);
+        if (!config.github.autoImplementIssues || !localAvailable || !openPrBranches || openPrBranches.has(branchName)) {
+          continue;
+        }
         const isPriorityBug = labels.some((l) => l.includes("bug") || l.includes("auto") || l.includes("ci"));
         const res = store.enqueueWorkItem(
           {
-            dedupeKey: `gh:issue:${repoCfg.repo}#${issue.number}:${issue.updatedAt}`,
+            dedupeKey: retryableDedupeKey(store, `gh:issue_impl:${repoCfg.repo}#${issue.number}`, now, retryCooldownMs),
             track: "github",
-            kind: "issue_triage",
+            kind: "issue_implement",
             source: "github",
             repo: repoCfg.repo,
             targetRef: `issue#${issue.number}`,
-            title: `[Issue Triage] ${repoCfg.repo} #${issue.number}: ${issue.title.slice(0, 80)}`,
+            title: `[Issue Implement] ${repoCfg.repo} #${issue.number}: ${issue.title.slice(0, 80)}`,
             description: [
               `Issue: ${issue.url}`,
               `Labels: ${labels.join(", ") || "none"}`,
-              "Inspect issue, locate relevant files cleanly, and produce triage analysis / reproducible test plan.",
+              `Implement on branch ${branchName}, verify, push it and open a ready PR that closes the issue; the fail-closed merge gate merges it.`,
             ].join("\n"),
             payload: {
               url: issue.url,
               issueNumber: issue.number,
+              issueTitle: issue.title,
               labels,
-              localPath: localAvailable ? repoCfg.localPath : null,
+              branchName,
+              baseRefName: repoCfg.defaultBranch || "main",
+              localPath: repoCfg.localPath,
               testCommand: repoCfg.testCommand,
+              preferHide: true,
+              hideMode: "mission_conductor",
             },
-            priority: isPriorityBug ? 65 : 40,
+            priority: isPriorityBug ? 65 : 45,
           },
           now,
         );

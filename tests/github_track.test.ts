@@ -9,9 +9,14 @@ import { SystemdHealthAdapter } from "../src/adapters/systemd.ts";
 import { loadConfig } from "../src/config.ts";
 import { AutoloopOrchestrator } from "../src/orchestrator.ts";
 import { AutoloopStore } from "../src/store.ts";
+import { dependencyInstallCommand, repoNodeBinDir } from "../src/node-runtime.ts";
 import {
+  chunkPrDiff,
   detectPrHoldReason,
   evaluatePrAutoMergeEligibility,
+  isDeferredIssue,
+  ownerBoundaryCategory,
+  retryableDedupeKey,
   runGitHubScan,
 } from "../src/tracks/github.ts";
 
@@ -1140,6 +1145,253 @@ describe("Track 1 GitHub scanner & fail-closed PR auto-merge", () => {
       }
     } finally {
       rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Autonomous issue/PR routing with owner boundaries", () => {
+  test("ownerBoundaryCategory routes approval-boundary titles and labels to the owner", () => {
+    expect(ownerBoundaryCategory("Add durable sandbox Bolta issuance pipeline")).toBe("money_tax");
+    expect(ownerBoundaryCategory("Port guarded Core5 Notion incremental sync to master")).toBe("notion_write");
+    expect(ownerBoundaryCategory("Enable external AI classification and correction generalization")).toBe("external_send");
+    expect(ownerBoundaryCategory("Mail 14·19: 보기 전용 역할과 보기 키")).toBe("access_control");
+    expect(ownerBoundaryCategory("Price operating start: approved backup and read-only principal")).toBe("production_ops");
+    expect(ownerBoundaryCategory("Tidy parser", ["needs-owner"])).toBe("owner_label");
+    expect(ownerBoundaryCategory("fix(types): clear basedpyright errors that fail CI")).toBeNull();
+    expect(ownerBoundaryCategory("Fix gated AI classification and correction replay")).toBeNull();
+    expect(isDeferredIssue("[DEFERRED] 멈춘 뒤 진행 현황", [])).toBe(true);
+    expect(isDeferredIssue("Refresh docs", ["wontfix"])).toBe(true);
+    expect(isDeferredIssue("Refresh docs", [])).toBe(false);
+  });
+
+  test("a new AI review block reason on the same head opens a new capped pr_fix round", async () => {
+    const tmpRepo = mkdtempSync("/dev/shm/autoloop-ai-fix-");
+    mkdirSync(join(tmpRepo, ".git"));
+    const store = new AutoloopStore(":memory:");
+    try {
+      const cfg = loadConfig();
+      cfg.github.maxAutoFixRoundsPerPr = 2;
+      cfg.github.repos = [{ repo: "whelp99-code/demo", localPath: tmpRepo, testCommand: "", defaultBranch: "main" }];
+      const head = "b1159beb5d8927c47aa59b78846bd3c7d3b455c8";
+      const gh = new GhAdapter(cfg, {
+        async exec(args) {
+          if (args[0] === "pr" && args[1] === "list") {
+            return {
+              exitCode: 0,
+              stderr: "",
+              stdout: JSON.stringify([
+                { number: 140, title: "Refresh AGENTS guidance", url: "u", isDraft: false, headRefName: "autoloop/issue-135", headRefOid: head, baseRefName: "main", mergeable: "MERGEABLE", reviewDecision: "", updatedAt: "x", statusCheckRollup: [] },
+              ]),
+            };
+          }
+          if (args[0] === "api" && args[1] === "graphql") {
+            const pullRequest = {
+              number: 140, title: "Refresh AGENTS guidance", body: "Closes #135", url: "u", state: "OPEN", isDraft: false,
+              baseRefName: "main", headRefName: "autoloop/issue-135", headRefOid: head, mergeable: "MERGEABLE", mergeStateStatus: "CLEAN",
+              reviewDecision: "", reviewThreads: { nodes: [] }, comments: { nodes: [] },
+              commits: { nodes: [{ commit: { statusCheckRollup: { contexts: { nodes: [] } } } }] },
+            };
+            return { exitCode: 0, stderr: "", stdout: JSON.stringify({ data: { repository: { mergeCommitAllowed: true, squashMergeAllowed: true, rebaseMergeAllowed: false, pullRequest } } }) };
+          }
+          if (args[0] === "api" || args[0] === "run" || args[0] === "issue") return { exitCode: 0, stderr: "", stdout: "[]" };
+          return { exitCode: 1, stderr: "unexpected", stdout: "" };
+        },
+      });
+      const fixes = () => store.listWorkItems({ track: "github", limit: 50 }).filter((i) => i.kind === "pr_fix");
+
+      store.setCursor("gh:ai_block:whelp99-code/demo#140", { headRefOid: head, reason: "diff truncated" }, 1_000);
+      await runGitHubScan(cfg, store, gh, 1_000_000, true);
+      expect(fixes().length).toBe(1);
+      expect(fixes()[0].dedupeKey).toContain(":ai-");
+
+      await runGitHubScan(cfg, store, gh, 1_100_000, true);
+      expect(fixes().length).toBe(1);
+
+      store.setCursor("gh:ai_block:whelp99-code/demo#140", { headRefOid: head, reason: "tests/AGENTS.md subdirectory count is wrong" }, 1_200_000);
+      await runGitHubScan(cfg, store, gh, 1_300_000, true);
+      expect(fixes().length).toBe(2);
+      expect(fixes().map((i) => i.payload.triggerReason).join(" ")).toContain("subdirectory count");
+
+      store.setCursor("gh:ai_block:whelp99-code/demo#140", { headRefOid: head, reason: "third reason" }, 1_400_000);
+      await runGitHubScan(cfg, store, gh, 1_500_000, true);
+      expect(fixes().length).toBe(2);
+    } finally {
+      store.close();
+      rmSync(tmpRepo, { recursive: true, force: true });
+    }
+  });
+
+  test("chunkPrDiff keeps whole files per chunk and fails closed on oversized diffs", () => {
+    const file = (name: string, bytes: number) => `diff --git a/${name} b/${name}\n${"+".repeat(bytes)}\n`;
+    const diff = file("a.md", 6000) + file("b.md", 6000) + file("c.md", 9000);
+    const split = chunkPrDiff(diff, 13_000, 6);
+    expect(split.ok).toBe(true);
+    if (split.ok) {
+      expect(split.chunks.map((c) => c.files)).toEqual([["a.md", "b.md"], ["c.md"]]);
+      expect(split.chunks.map((c) => c.text).join("")).toBe(diff);
+    }
+    const big = chunkPrDiff(file("huge.ts", 20_000), 13_000, 6);
+    expect(big.ok).toBe(false);
+    expect(chunkPrDiff(file("a", 9000) + file("b", 9000) + file("c", 9000), 13_000, 2).ok).toBe(false);
+    expect(chunkPrDiff("", 13_000, 6)).toEqual({ ok: true, chunks: [] });
+    const withLock = chunkPrDiff(file("src/x.ts", 100) + file("package-lock.json", 50_000) + file("bun.lock", 50_000), 13_000, 6);
+    expect(withLock.ok && withLock.chunks.map((c) => c.files)).toEqual([["src/x.ts"]]);
+  });
+
+  test("GhAdapter issue/PR writers parse gh output and surface failures", async () => {
+    const calls: string[][] = [];
+    const gh = new GhAdapter(loadConfig(), {
+      async exec(args) {
+        calls.push(args);
+        if (args[0] === "api") return { exitCode: 0, stderr: "", stdout: args[1].endsWith("autoloop/issue-7") ? "2\n" : "0\n" };
+        if (args[0] === "pr") return { exitCode: 0, stderr: "", stdout: "https://github.com/whelp99-code/demo/pull/88\n" };
+        return { exitCode: 1, stderr: "GraphQL: Resource not accessible", stdout: "" };
+      },
+    });
+    expect(await gh.branchAheadBy("whelp99-code/demo", "main", "autoloop/issue-7")).toBe(2);
+    expect(await gh.branchAheadBy("whelp99-code/demo", "main", "autoloop/issue-8")).toBe(0);
+    const pr = await gh.createPr("whelp99-code/demo", { base: "main", head: "autoloop/issue-7", title: "t (#7)", body: "Closes #7" });
+    expect(pr).toEqual({ ok: true, number: 88, url: "https://github.com/whelp99-code/demo/pull/88" });
+    expect(calls.find((c) => c[0] === "pr")).toContain("autoloop/issue-7");
+    const comment = await gh.commentIssue("whelp99-code/demo", 7, "x");
+    expect(comment.ok).toBe(false);
+    expect(comment.error).toContain("not accessible");
+  });
+
+  test("repoNodeBinDir honours .nvmrc only when that Node version is installed", () => {
+    const root = mkdtempSync("/dev/shm/autoloop-node-");
+    try {
+      const repo = join(root, "repo");
+      const nvm = join(root, "nvm");
+      mkdirSync(repo);
+      mkdirSync(join(nvm, "v24.19.0", "bin"), { recursive: true });
+      writeFileSync(join(nvm, "v24.19.0", "bin", "node"), "");
+      expect(repoNodeBinDir(repo, nvm)).toBeNull();
+      writeFileSync(join(repo, ".nvmrc"), "24.19.0\n");
+      expect(repoNodeBinDir(repo, nvm)).toBe(join(nvm, "v24.19.0", "bin"));
+      writeFileSync(join(repo, ".nvmrc"), "22.1.0\n");
+      expect(repoNodeBinDir(repo, nvm)).toBeNull();
+
+      expect(dependencyInstallCommand(repo)).toBeNull();
+      writeFileSync(join(repo, "package.json"), "{}");
+      writeFileSync(join(repo, "package-lock.json"), "{}");
+      expect(dependencyInstallCommand(repo)).toBe("npm ci --no-audit --no-fund");
+      writeFileSync(join(repo, "pnpm-lock.yaml"), "");
+      expect(dependencyInstallCommand(repo)).toBe("pnpm install --frozen-lockfile");
+      mkdirSync(join(repo, "node_modules"));
+      expect(dependencyInstallCommand(repo)).toBeNull();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("runGitHubScan implements safe issues, promotes safe drafts, records owner decisions, and retries failures after cooldown", async () => {
+    const tmpRepo = mkdtempSync("/dev/shm/autoloop-scan-issue-");
+    mkdirSync(join(tmpRepo, ".git"));
+    const store = new AutoloopStore(":memory:");
+    try {
+      const cfg = loadConfig();
+      cfg.github.autoImplementIssues = true;
+      cfg.github.promoteSafeDrafts = true;
+      cfg.github.failedRetryCooldownHours = 6;
+      cfg.github.maxNewTasksPerScan = 10;
+      cfg.github.repos = [
+        { repo: "whelp99-code/demo", localPath: tmpRepo, testCommand: "bun test", defaultBranch: "main" },
+      ];
+      const pr = (number: number, title: string, isDraft: boolean, headRefName: string) => ({
+        number,
+        title,
+        url: `https://github.com/whelp99-code/demo/pull/${number}`,
+        isDraft,
+        headRefName,
+        headRefOid: `head${number}`.padEnd(40, "0"),
+        baseRefName: "main",
+        mergeable: "MERGEABLE",
+        reviewDecision: "",
+        updatedAt: "2026-12-09T00:00:00Z",
+        statusCheckRollup: [],
+      });
+      const issue = (number: number, title: string, labels: string[] = []) => ({
+        number,
+        title,
+        url: `https://github.com/whelp99-code/demo/issues/${number}`,
+        updatedAt: "2026-12-09T00:00:00Z",
+        labels: labels.map((name) => ({ name })),
+      });
+      const graphqlCalls: string[] = [];
+      const gh = new GhAdapter(cfg, {
+        async exec(args) {
+          if (args[0] === "pr" && args[1] === "list") {
+            return {
+              exitCode: 0,
+              stderr: "",
+              stdout: JSON.stringify([
+                pr(87, "Port guarded Core5 Notion incremental sync to master", false, "feat/notion"),
+                pr(119, "Fix gated AI classification and correction replay", true, "fix/ai"),
+                pr(120, "[시험] experiment", true, "exp/x"),
+                pr(121, "Refresh docs (#13)", false, "autoloop/issue-13"),
+              ]),
+            };
+          }
+          if (args[0] === "issue" && args[1] === "list") {
+            return {
+              exitCode: 0,
+              stderr: "",
+              stdout: JSON.stringify([
+                issue(10, "Fix flaky parser test", ["bug"]),
+                issue(11, "Enable external AI classification"),
+                issue(12, "[DEFERRED] later"),
+                issue(13, "Refresh docs"),
+              ]),
+            };
+          }
+          if (args[0] === "api" && args[1] === "graphql") {
+            graphqlCalls.push(args.join(" "));
+            return { exitCode: 1, stderr: "not stubbed", stdout: "" };
+          }
+          if (args[0] === "api" || args[0] === "run") return { exitCode: 0, stderr: "", stdout: "[]" };
+          return { exitCode: 1, stderr: "unexpected", stdout: "" };
+        },
+      });
+
+      const t0 = 1_000_000;
+      await runGitHubScan(cfg, store, gh, t0, true);
+      const items = store.listWorkItems({ track: "github", limit: 50 });
+      const byRef = (ref: string) => items.filter((i) => i.targetRef === ref);
+
+      const pr87 = byRef("pr#87");
+      expect(pr87.map((i) => [i.kind, i.state])).toEqual([["owner_decision", "blocked"]]);
+      expect(pr87[0].resultSummary).toContain("notion_write");
+      expect(graphqlCalls.some((c) => c.includes("pr=87"))).toBe(false);
+
+      expect(byRef("pr#119").map((i) => i.kind)).toEqual(["pr_promote"]);
+      expect(byRef("pr#120")).toEqual([]);
+
+      const impl = byRef("issue#10");
+      expect(impl.map((i) => i.kind)).toEqual(["issue_implement"]);
+      expect(impl[0].payload.hideMode).toBe("mission_conductor");
+      expect(impl[0].payload.branchName).toBe("autoloop/issue-10");
+      expect(impl[0].state).toBe("queued");
+
+      expect(byRef("issue#11").map((i) => [i.kind, i.state])).toEqual([["owner_decision", "blocked"]]);
+      expect(byRef("issue#12")).toEqual([]);
+      expect(byRef("issue#13")).toEqual([]);
+
+      const again = await runGitHubScan(cfg, store, gh, t0 + 1000, true);
+      expect(again.enqueued).toBe(0);
+
+      store.finishWorkItem(impl[0].id, "failed", { summary: "hide spawn failed" }, t0 + 2000);
+      const tooSoon = await runGitHubScan(cfg, store, gh, t0 + 3600_000, true);
+      expect(tooSoon.enqueued).toBe(0);
+      const afterCooldown = await runGitHubScan(cfg, store, gh, t0 + 7 * 3600_000, true);
+      expect(afterCooldown.enqueued).toBe(1);
+      expect(store.findByDedupeKey("gh:issue_impl:whelp99-code/demo#10:retry1")?.state).toBe("queued");
+      expect(retryableDedupeKey(store, "gh:issue_impl:whelp99-code/demo#10", t0 + 7 * 3600_000, 6 * 3600_000)).toBe(
+        "gh:issue_impl:whelp99-code/demo#10:retry1",
+      );
+    } finally {
+      store.close();
+      rmSync(tmpRepo, { recursive: true, force: true });
     }
   });
 });

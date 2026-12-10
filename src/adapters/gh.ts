@@ -236,7 +236,7 @@ export class GhAdapter {
       "--state",
       "open",
       "--limit",
-      "15",
+      "100",
       "--json",
       "number,title,url,updatedAt,labels",
     ]);
@@ -490,6 +490,59 @@ export class GhAdapter {
       out.push(`### Workflow: ${run.name} (${run.url})\n${excerpt || "(no failed step log)"}`);
     }
     return out;
+  }
+
+  /** Commits `branch` has on origin beyond `base`, or null when the branch or comparison is unavailable. */
+  async branchAheadBy(repo: string, base: string, branch: string): Promise<number | null> {
+    const res = await this.runner.exec(["api", `repos/${repo}/compare/${base}...${branch}`, "--jq", ".ahead_by"]);
+    if (res.exitCode !== 0) return null;
+    const ahead = Number(res.stdout.trim());
+    return Number.isFinite(ahead) ? ahead : null;
+  }
+
+  async createPr(
+    repo: string,
+    params: { base: string; head: string; title: string; body: string },
+  ): Promise<{ ok: boolean; number?: number; url?: string; error?: string }> {
+    const res = await this.runner.exec([
+      "pr",
+      "create",
+      "-R",
+      repo,
+      "--base",
+      params.base,
+      "--head",
+      params.head,
+      "--title",
+      params.title,
+      "--body",
+      params.body,
+    ]);
+    const url = res.stdout.match(/https:\/\/github\.com\/\S+\/pull\/(\d+)/);
+    if (res.exitCode !== 0 || !url) {
+      return { ok: false, error: res.stderr.trim() || `gh pr create exit ${res.exitCode}` };
+    }
+    return { ok: true, number: Number(url[1]), url: url[0] };
+  }
+
+  async commentIssue(repo: string, issueNumber: number, body: string): Promise<{ ok: boolean; error?: string }> {
+    const res = await this.runner.exec(["issue", "comment", String(issueNumber), "-R", repo, "--body", body]);
+    return res.exitCode === 0 ? { ok: true } : { ok: false, error: res.stderr.trim() || `gh issue comment exit ${res.exitCode}` };
+  }
+
+  async closeIssueCompleted(repo: string, issueNumber: number, comment: string): Promise<{ ok: boolean; error?: string }> {
+    const res = await this.runner.exec([
+      "issue",
+      "close",
+      String(issueNumber),
+      "-R",
+      repo,
+      "--reason",
+      "completed",
+      "--comment",
+      comment,
+    ]);
+    return res.exitCode === 0 ? { ok: true } : { ok: false, error: res.stderr.trim() || `gh issue close exit ${res.exitCode}` };
   }
 
   /** Merge an already-verified PR using strict `--match-head-commit` protection (never `--admin`). */
