@@ -434,6 +434,39 @@ export class AutoloopStore {
     );
   }
 
+  /** Keep long-running Hide missions alive across tick intervals without lease expiration. */
+  extendWorkItemLease(id: string, leaseSeconds: number, now = Date.now()): void {
+    this.db.run(
+      `UPDATE work_items
+       SET lease_expires_at = ?, updated_at = ?
+       WHERE id = ? AND state = 'running'`,
+      [now + leaseSeconds * 1000, now, id],
+    );
+  }
+
+  /** Defer a leased item cleanly when waiting on a repo-wide lock without penalizing retry attempts. */
+  requeueDeferredWorkItem(id: string, nextRetryAt: number, summary: string, now = Date.now()): void {
+    this.db.run(
+      `UPDATE work_items
+       SET state = 'queued', lease_owner = NULL, lease_expires_at = NULL,
+           attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END,
+           next_retry_at = ?, result_summary = ?, updated_at = ?
+       WHERE id = ?`,
+      [nextRetryAt, summary, now, id],
+    );
+  }
+
+  /** Count dispatched/completed items for a specific repo + targetRef since `sinceMs` (for per-PR fix caps). */
+  countWorkItemsByTargetSince(repo: string, targetRef: string, kind: string, sinceMs: number): number {
+    const row = this.db
+      .query(
+        `SELECT COUNT(*) AS c FROM work_items
+         WHERE repo = ? AND target_ref = ? AND kind = ? AND created_at >= ? AND state != 'cancelled'`,
+      )
+      .get(repo, targetRef, kind, sinceMs) as { c?: number } | null;
+    return Number(row?.c ?? 0);
+  }
+
   finishWorkItem(
     id: string,
     outcome: "completed" | "blocked" | "failed" | "queued",

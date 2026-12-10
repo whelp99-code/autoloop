@@ -86,9 +86,12 @@
     "scanIntervalSeconds": 300,
     "maxNewTasksPerScan": 6,
     "autoCreateFixBranch": true,
-    "autoPush": false,
-    "autoMerge": false,
+    "autoPush": true,
+    "autoMerge": true,
     "autoExecuteWorkers": true,
+    "hideMissionForPrFix": true,
+    "hideConductorKind": "codex",
+    "maxAutoFixRoundsPerPr": 2,
     "repos": [
       {
         "repo": "whelp99-code/second-brain-app",

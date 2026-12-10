@@ -1,11 +1,13 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { GhAdapter } from "./adapters/gh.ts";
 import { HcAdapter } from "./adapters/hc.ts";
 import { redactHideSecrets } from "./adapters/hide.ts";
 import { runAiCliPrompt, stripOmoBalanceBanner } from "./ai.ts";
 import { loadConfig } from "./config.ts";
 import { appendRawRecord, buildKnowledgeContextSnippet, truncateExcerpt } from "./knowledge.ts";
 import { AutoloopStore } from "./store.ts";
+import { evaluatePrAutoMergeEligibility } from "./tracks/github.ts";
 
 interface CliArgs {
   itemId: string;
@@ -42,12 +44,17 @@ async function execShell(
   cwd: string,
   timeoutMs = 180_000,
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+  const fastTmpDir =
+    existsSync("/dev/shm") && (!process.env.TMPDIR || process.env.TMPDIR.includes(".bot-tmp"))
+      ? "/dev/shm"
+      : process.env.TMPDIR;
   const proc = Bun.spawn(["bash", "-lc", command], {
     cwd,
     env: {
       ...process.env,
       HOME: "/home/jm",
       NO_COLOR: "1",
+      ...(fastTmpDir ? { TMPDIR: fastTmpDir } : {}),
     },
     stdout: "pipe",
     stderr: "pipe",
@@ -73,6 +80,34 @@ async function execShell(
     stdout: stdout.slice(-8000),
     stderr: (timedOut ? `${stderr}\n[timeout after ${timeoutMs}ms]` : stderr).slice(-4000),
   };
+}
+
+function parseAiReviewVerdict(rawText: string): { verdict: "PASS" | "BLOCK"; reason: string } {
+  const cleaned = rawText.replace(/```json\s*/gi, "").replace(/```/g, "").trim();
+  const jsonMatch = cleaned.match(/\{[\s\S]*?"verdict"\s*:\s*"(PASS|BLOCK)"[\s\S]*?\}/i);
+  if (jsonMatch) {
+    try {
+      const parsed = JSON.parse(jsonMatch[0]) as { verdict?: string; reason?: string };
+      const v = String(parsed.verdict ?? "").toUpperCase();
+      if (v === "PASS" || v === "BLOCK") {
+        return {
+          verdict: v,
+          reason: String(parsed.reason ?? (v === "PASS" ? "AI verification passed" : "Blocked by AI reviewer")).slice(0, 220),
+        };
+      }
+    } catch {
+      // fall through to marker parsing
+    }
+  }
+  const lineMatch = cleaned.match(/AUTOLOOP_VERIFY:\s*(PASS|BLOCK)\b(?:\s*[:-]\s*(.+))?/i);
+  if (lineMatch) {
+    const v = lineMatch[1].toUpperCase() === "PASS" ? "PASS" : "BLOCK";
+    return {
+      verdict: v,
+      reason: String(lineMatch[2] ?? (v === "PASS" ? "AI verification passed" : "Blocked by AI reviewer")).slice(0, 220),
+    };
+  }
+  return { verdict: "BLOCK", reason: "Unparseable AI review verdict (fail-closed)" };
 }
 
 function sanitizeWorkerOutput(text: string): string {
@@ -166,7 +201,7 @@ async function runWorker(): Promise<number> {
           `Parent goal: ${String(item.payload.goalText ?? item.description)}`,
           depNotes.length > 0 ? `Completed prerequisite results:\n${depNotes.join("\n\n")}` : "",
           kbSnippet,
-          "Safety policy: Never force-push, auto-merge PRs, restart unrelated bots, post to Slack, or read/print plaintext secrets/private keys.",
+          "Safety policy: Never force-push, merge unverified PRs, bypass holds/failing checks, restart unrelated bots, post unsolicited messages to Slack, or read/print plaintext secrets/private keys.",
           `Sub-task instructions:\n${String(item.payload.prompt ?? item.description)}`,
           "Respond cleanly with concrete verified facts, exact numbers/commands observed, and a concise 1-line summary at the end.",
         ]
@@ -213,6 +248,8 @@ async function runWorker(): Promise<number> {
       const prNum = typeof item.payload.prNumber === "number" ? item.payload.prNumber : null;
       const issueNum = typeof item.payload.issueNumber === "number" ? item.payload.issueNumber : null;
       const testCmd = typeof item.payload.testCommand === "string" ? item.payload.testCommand : "";
+      details.headSha = item.headSha;
+      details.localVerifyPassed = null;
 
       if (existsSync(join(cwd, ".git"))) {
         const gitInfo = await execShell("git status --short && git log -n 3 --oneline", cwd, 15_000);
@@ -221,7 +258,7 @@ async function runWorker(): Promise<number> {
 
       if (prNum && repo) {
         const prMeta = await execShell(
-          `${config.github.ghBin} pr view ${prNum} -R ${repo} --json number,title,state,mergeable,headRefOid,statusCheckRollup`,
+          `${config.github.ghBin} pr view ${prNum} -R ${repo} --json number,title,state,isDraft,baseRefName,headRefName,headRefOid,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup`,
           cwd,
           25_000,
         );
@@ -241,6 +278,7 @@ async function runWorker(): Promise<number> {
         const testRes = await execShell(testCmd, cwd, 180_000);
         details.testCommand = testCmd;
         details.testExitCode = testRes.exitCode;
+        details.localVerifyPassed = testRes.exitCode === 0;
         sections.push(
           `## Local Verification (\`${testCmd}\`)`,
           `- Exit code: \`${testRes.exitCode}\``,
@@ -249,14 +287,99 @@ async function runWorker(): Promise<number> {
           "```",
           "",
         );
-        if (testRes.exitCode !== 0 && item.kind === "pr_fix") {
-          summary = `Reproduced local test failure (exit ${testRes.exitCode}) on ${item.targetRef}; patch requires review/fix`;
-          details.reproducedFailure = true;
+        if (testRes.exitCode !== 0) {
+          if (item.kind === "pr_fix") {
+            summary = `Reproduced local test failure (exit ${testRes.exitCode}) on ${item.targetRef}; patch requires review/fix`;
+            details.reproducedFailure = true;
+          } else {
+            outcome = "failed";
+            summary = `Local verification failed (exit ${testRes.exitCode}) on ${item.repo} ${item.targetRef}`;
+          }
         } else {
-          summary = `Verified ${item.repo} ${item.targetRef} (test exit=${testRes.exitCode})`;
+          summary = `Verified ${item.repo} ${item.targetRef} (test exit=0)`;
         }
       } else {
         summary = `Inspected ${item.repo ?? ""} ${item.targetRef ?? ""} (${item.kind})`;
+      }
+
+      if (prNum && repo && config.github.autoMerge && outcome !== "failed") {
+        const gh = new GhAdapter(config);
+        const readiness = await gh.inspectPrMergeReadiness(repo, prNum);
+        const preGate = evaluatePrAutoMergeEligibility(readiness, {
+          expectedHeadSha: item.headSha,
+          hasLocalTestCommand: Boolean(testCmd),
+          localVerifyPassed: typeof details.localVerifyPassed === "boolean" ? details.localVerifyPassed : null,
+          aiReviewRequired: false,
+        });
+        details.mergeReadinessOk = readiness.ok;
+        details.mergeStateStatus = readiness.mergeStateStatus;
+        details.unresolvedThreadCount = readiness.unresolvedThreadCount;
+        details.preGateReason = preGate.reason;
+        details.pendingCi = preGate.pendingCi;
+        sections.push(
+          "## PR Auto-Merge Pre-Gate",
+          `- Pre-gate eligible: \`${preGate.eligible}\` (\`${preGate.reason}\`)`,
+          `- Merge state / unresolved threads / Codex unresolved: \`${readiness.mergeStateStatus}\` / \`${readiness.unresolvedThreadCount}\` / \`${readiness.codexHasUnresolvedFindings}\``,
+          "",
+        );
+
+        if (preGate.eligible && config.hub.aiWorkerEnabled) {
+          const prDetail = await execShell(
+            `${config.github.ghBin} pr view ${prNum} -R ${repo} --json number,title,body,baseRefName,headRefName,headRefOid,files,commits`,
+            cwd,
+            25_000,
+          );
+          const prDiff = await execShell(
+            `${config.github.ghBin} pr diff ${prNum} -R ${repo} --exclude '*lock*' --exclude '*.lock' | head -c 20000`,
+            cwd,
+            25_000,
+          );
+          const reviewPrompt = [
+            `IMPORTANT: ALL PR metadata and code diffs are ALREADY embedded below. Tools are DISABLED (--no-tools).`,
+            `Do NOT write any introductory sentence, plan, or explanation before your answer. Do NOT say "I'll inspect" or "Let me check".`,
+            `Task: Perform a strict fail-closed pre-merge review for ${repo} PR #${prNum} (${readiness.headRefName} -> ${readiness.baseRefName}, head ${readiness.headRefOid}).`,
+            `Local test verification: ${testCmd ? `RAN (${testCmd}) -> PASSED` : "not configured (relying on GitHub CI checks passing cleanly + diff inspection)"}.`,
+            "Verify against ALL 3 rules:",
+            "1. Bugs, logic errors, regressions, broken error handling, type errors, or security issues in the code/lockfile metadata.",
+            "2. Unintended out-of-scope edits or hardcoded secrets/tokens/credentials.",
+            `3. Explicit draft/WIP/test holds or do-not-merge instructions targeting the actual base branch (${readiness.baseRefName}). Note: 'do not merge into master' does NOT block merging into '${readiness.baseRefName}' when baseRefName != 'master'.`,
+            `PR Metadata:\n${prDetail.stdout.trim() || prDetail.stderr.trim()}`,
+            `PR Code Diff (lockfiles summarized in Metadata; up to 20KB):\n${prDiff.stdout.trim() || "(no non-lock code diff)"}`,
+            'Respond IMMEDIATELY with ONLY:\n{"verdict":"PASS"|"BLOCK","reason":"concise 1-sentence reason"}\nAUTOLOOP_VERIFY: PASS|BLOCK',
+          ].join("\n\n");
+
+          const aiRes = await runAiCliPrompt(config.hub.plannerBin, reviewPrompt, config.workspaceRoot, {
+            allowTools: false,
+            timeoutMs: 90_000,
+          });
+          const cleanOut = sanitizeWorkerOutput(aiRes.stdout);
+          const parsed = aiRes.ok
+            ? parseAiReviewVerdict(cleanOut)
+            : { verdict: "BLOCK" as const, reason: `AI reviewer failed (exit ${aiRes.exitCode})` };
+          details.aiReviewVerdict = parsed.verdict;
+          details.aiReviewReason = parsed.reason;
+          sections.push(
+            "## AI PR Verification",
+            `- Verdict: \`${parsed.verdict}\` (${parsed.reason})`,
+            `- Exit code: \`${aiRes.exitCode}\``,
+            "```",
+            cleanOut.slice(-4000) || sanitizeWorkerOutput(aiRes.stderr).slice(-2000) || "(no output)",
+            "```",
+            `AUTOLOOP_VERIFY: ${parsed.verdict} - ${parsed.reason}`,
+            "",
+          );
+          summary = `${summary} (${parsed.verdict}: ${parsed.reason})`;
+        } else if (preGate.eligible) {
+          sections.push(`AUTOLOOP_VERIFY: PASS - ${preGate.reason}`, "");
+        } else {
+          details.aiReviewVerdict = null;
+          details.aiReviewReason = preGate.reason;
+          sections.push(
+            `AUTOLOOP_VERIFY: ${preGate.pendingCi ? "PENDING" : "BLOCK"} - ${preGate.reason}`,
+            "",
+          );
+          summary = `${summary} (${preGate.reason})`;
+        }
       }
     } else if (item.track === "backlog") {
       const shellCmd =

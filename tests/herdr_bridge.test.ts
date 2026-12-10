@@ -62,4 +62,35 @@ describe("Ovis / herdr bridge adapter", () => {
     expect(sentCommands.some((c) => c[0] === "pane" && c[1] === "send-text")).toBe(true);
     expect(sentCommands.some((c) => c[0] === "pane" && c[1] === "send-keys" && c[3] === "Enter")).toBe(true);
   });
+
+  test("handles missing cmdline or name in foreground process metadata without crashing", async () => {
+    const cfg = loadConfig();
+    const adapter = new HerdrBridgeAdapter(cfg, {
+      async exec() {
+        return {
+          exitCode: 0,
+          stderr: "",
+          stdout: JSON.stringify({
+            result: {
+              process_info: {
+                pane_id: "w14:p2",
+                foreground_processes: [
+                  { pid: 201 },
+                  { pid: 202, argv: ["bun", "run", "omonyang"] },
+                ],
+              },
+            },
+          }),
+        };
+      },
+    });
+
+    const matchByArgv = await adapter.checkPaneProcess("w14:p2", "omonyang");
+    expect(matchByArgv.healthy).toBe(true);
+    expect(matchByArgv.detail).toContain("unknown");
+
+    const miss = await adapter.checkPaneProcess("w14:p2", "nonexistent");
+    expect(miss.healthy).toBe(false);
+    expect(miss.detail).toContain("running 'unknown'");
+  });
 });

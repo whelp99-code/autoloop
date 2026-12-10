@@ -154,6 +154,21 @@ export const SEEDED_OPTION1_GAPS: UpsertGapInput[] = [
       "Migrate legacy bot supervisors onto unified `herdr-core` session identities instead of UI pane coordinates.",
     status: "mitigated",
   },
+  {
+    gapKey: "hide-mission-requires-ui-renderer",
+    category: "hide",
+    severity: "high",
+    title: "Hide `hide mission create` requires active UI renderer (`clients > 0`)",
+    symptom:
+      "Agents inside a Hide pane receive `mission_projects_loading` / `renderer_unavailable` when calling `hide mission create` while `hide status` shows `clients 0`.",
+    rootCause:
+      "Hide couples project loading for native `hide mission` commands to an active desktop/browser renderer client.",
+    option1Workaround:
+      "Conductor brief attempts native `hide mission` first and seamlessly falls back inside the same isolated Hide worktree pane to Direct PR Fix Mode, handing off CI polling and fail-closed merge to `autoloop`.",
+    option2Requirement:
+      "Decouple mission creation & project loading from UI renderer presence so headless 24h missions run natively at `clients 0`.",
+    status: "mitigated",
+  },
 ];
 
 export function seedInitialGaps(store: AutoloopStore, now = Date.now()): void {

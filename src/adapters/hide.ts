@@ -349,14 +349,21 @@ export class HideAdapter {
     }
   }
 
-  async psCount(cwdOverride?: string | null): Promise<number> {
+  hasOpenMissionForProject(repoPath: string): { open: boolean; missionIds: string[] } {
+    const { openMissions } = this.readStateMetadata();
+    const matching = openMissions.filter((m) => m.project === repoPath).map((m) => m.id);
+    return { open: matching.length > 0, missionIds: matching };
+  }
+
+  async listLiveAgentNames(cwdOverride?: string | null): Promise<{ count: number; names: Set<string> }> {
     const cwd = cwdOverride ?? this.pickRegisteredCwd();
-    if (!cwd) return 0;
+    const names = new Set<string>();
+    if (!cwd) return { count: 0, names };
     const res = await this.execJson<{
-      panes?: Array<{ agent?: { id?: string | null; state?: string | null } | null }>;
-      agents?: Array<{ id?: string | null; state?: string | null }>;
+      panes?: Array<{ agent?: { id?: string | null; name?: string | null; state?: string | null } | null }>;
+      agents?: Array<{ id?: string | null; name?: string | null; state?: string | null }>;
     }>(["ps", "--all", "--json"], cwd);
-    if (!res.ok) return 0;
+    if (!res.ok) return { count: 0, names };
 
     const inactiveStates = new Set(["ended", "asleep", "closed", "disconnected"]);
     const liveIds = new Set<string>();
@@ -365,18 +372,24 @@ export class HideAdapter {
     for (const pane of res.value?.panes ?? []) {
       const ag = pane.agent;
       if (!ag) continue;
+      if (ag.name) names.add(ag.name);
       if (!ag.state || !inactiveStates.has(ag.state)) {
         if (ag.id) liveIds.add(ag.id);
         else unnamedLive++;
       }
     }
     for (const ag of res.value?.agents ?? []) {
+      if (ag.name) names.add(ag.name);
       if (ag.state && !inactiveStates.has(ag.state)) {
         if (ag.id) liveIds.add(ag.id);
         else unnamedLive++;
       }
     }
-    return liveIds.size + unnamedLive;
+    return { count: liveIds.size + unnamedLive, names };
+  }
+
+  async psCount(cwdOverride?: string | null): Promise<number> {
+    return (await this.listLiveAgentNames(cwdOverride)).count;
   }
 
   async snapshot(): Promise<HideBridgeSnapshot> {
@@ -461,6 +474,8 @@ export class HideAdapter {
     briefFile: string;
     branch?: string;
     worktreePath?: string | null;
+    model?: string;
+    effort?: string;
   }): Promise<{ ok: boolean; agentId?: string; reason?: string }> {
     const args = [
       "agent",
@@ -479,6 +494,12 @@ export class HideAdapter {
       if (options.worktreePath) {
         args.push("--path", options.worktreePath);
       }
+    }
+    if (options.model) {
+      args.push("--model", options.model);
+    }
+    if (options.effort) {
+      args.push("--effort", options.effort);
     }
     args.push("--brief-file", options.briefFile, "--json");
 

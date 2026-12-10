@@ -111,6 +111,9 @@ export interface AutoloopConfig {
     autoPush: boolean;
     autoMerge: boolean;
     autoExecuteWorkers: boolean;
+    hideMissionForPrFix?: boolean;
+    hideConductorKind?: "codex" | "claude";
+    maxAutoFixRoundsPerPr?: number;
     repos: RepoConfig[];
   };
   backlog: {

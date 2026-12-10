@@ -24,8 +24,8 @@ export interface HerdrPaneInfo {
 
 export interface HerdrForegroundProcess {
   pid: number;
-  name: string;
-  cmdline: string;
+  name?: string;
+  cmdline?: string;
   cwd?: string;
   argv?: string[];
 }
@@ -144,30 +144,31 @@ export class HerdrBridgeAdapter {
       return { healthy: false, detail: `pane ${paneId} has no foreground process` };
     }
     const first = procs[0];
-    if (SHELL_NAMES.has(first.name)) {
+    const firstName = first.name ?? "";
+    if (SHELL_NAMES.has(firstName)) {
       return {
         healthy: false,
-        detail: `pane ${paneId} sitting at bare shell (${first.name})`,
+        detail: `pane ${paneId} sitting at bare shell (${firstName})`,
       };
     }
     if (expectedSubstring) {
       const needle = expectedSubstring.toLowerCase();
       const matched = procs.some(
         (p) =>
-          p.name.toLowerCase().includes(needle) ||
-          p.cmdline.toLowerCase().includes(needle) ||
-          (p.argv ?? []).some((a) => a.toLowerCase().includes(needle)),
+          (p.name ?? "").toLowerCase().includes(needle) ||
+          (p.cmdline ?? "").toLowerCase().includes(needle) ||
+          (p.argv ?? []).some((a) => String(a ?? "").toLowerCase().includes(needle)),
       );
       if (!matched) {
         return {
           healthy: false,
-          detail: `pane ${paneId} running '${first.name}' instead of '${expectedSubstring}'`,
+          detail: `pane ${paneId} running '${firstName || "unknown"}' instead of '${expectedSubstring}'`,
         };
       }
     }
     return {
       healthy: true,
-      detail: `pane ${paneId} active (${first.name}, pid=${first.pid})`,
+      detail: `pane ${paneId} active (${firstName || "unknown"}, pid=${first.pid})`,
     };
   }
 

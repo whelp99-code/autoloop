@@ -149,7 +149,7 @@ export async function submitNaturalGoal(
   const plannerPrompt = [
     "Decompose the user goal into 2 to 5 concrete, parallelizable autonomous sub-steps.",
     "Return ONLY valid JSON: {\"steps\":[{\"role\":\"research|implement|verify\",\"title\":\"...\",\"prompt\":\"...\",\"cwd\":\"/optional/dir\",\"dependsOnSteps\":[...]}]}.",
-    "Rules: For multiple independent repos/services/checks, create parallel `research` steps with `dependsOnSteps: []` (one per target with explicit `cwd`), plus one final `verify` synthesis step whose `dependsOnSteps` lists all prerequisite indices; use `implement` ONLY when the goal asks to modify files; never schedule unauthorized merge/push/Slack broadcast or ask workers to print secrets.",
+    "Rules: For multiple independent repos/services/checks, create parallel `research` steps with `dependsOnSteps: []` (one per target with explicit `cwd`), plus one final `verify` synthesis step whose `dependsOnSteps` lists all prerequisite indices; use `implement` ONLY when the goal asks to modify files; never schedule unverified PR merge, unauthorized push/force-push, proactive Slack broadcast, or ask workers to print secrets.",
     options?.repo ? `Target repository: ${options.repo}` : "",
     options?.cwd ? `Target directory: ${options.cwd}` : "",
     knowledgeSnippet,

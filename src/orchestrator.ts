@@ -12,10 +12,107 @@ import { appendRawRecord, distillKnowledgeFromItem, maybeSyncKnowledgeToHideMemo
 import { writeStatusReport } from "./report.ts";
 import type { AutoloopStore } from "./store.ts";
 import { runBacklogScan } from "./tracks/backlog.ts";
-import { findRepoConfig, runGitHubScan } from "./tracks/github.ts";
+import { evaluatePrAutoMergeEligibility, findRepoConfig, runGitHubScan } from "./tracks/github.ts";
 import { synthesizeCompletedGoals } from "./tracks/goal.ts";
 import { runHealthSweep } from "./tracks/health.ts";
-import type { AutoloopConfig, ExecutionBackend, TickSummary, WorkItem, WorkRun } from "./types.ts";
+import type { AutoloopConfig, ExecutionBackend, RepoConfig, TickSummary, WorkItem, WorkRun } from "./types.ts";
+
+function buildHideConductorBrief(
+  item: WorkItem,
+  repoCfg: RepoConfig | null,
+  config: AutoloopConfig,
+): string {
+  const repo = item.repo ?? "unknown-repo";
+  const repoShort = repo.split("/")[1] ?? repo;
+  const prNum = typeof item.payload.prNumber === "number" ? item.payload.prNumber : 0;
+  const headRefName = typeof item.payload.headRefName === "string" ? item.payload.headRefName : "";
+  const baseRefName =
+    typeof item.payload.baseRefName === "string"
+      ? item.payload.baseRefName
+      : repoCfg?.defaultBranch || "main";
+  const headRefOid = typeof item.payload.headRefOid === "string" ? item.payload.headRefOid : (item.headSha ?? "");
+  const triggerReason =
+    typeof item.payload.triggerReason === "string" ? item.payload.triggerReason : item.title;
+  const testCommand =
+    typeof item.payload.testCommand === "string" && item.payload.testCommand.trim()
+      ? item.payload.testCommand.trim()
+      : repoCfg?.testCommand || "";
+  const threads = Array.isArray(item.payload.unresolvedThreads)
+    ? (item.payload.unresolvedThreads as Array<{
+        path?: string | null;
+        line?: number | null;
+        isOutdated?: boolean;
+        comments?: Array<{ author?: string; body?: string }>;
+      }>)
+    : [];
+  const ciLogs = Array.isArray(item.payload.ciFailureLogs)
+    ? (item.payload.ciFailureLogs as string[])
+    : [];
+
+  const threadBlock =
+    threads.length > 0
+      ? threads
+          .slice(0, 8)
+          .map((t, idx) => {
+            const loc = t.path ? `${t.path}${t.line ? `:${t.line}` : ""}` : "general";
+            const last = t.comments?.[t.comments.length - 1];
+            return `${idx + 1}. [${loc}${t.isOutdated ? " outdated" : ""}] ${last?.author ?? "reviewer"}: ${String(last?.body ?? "").replace(/\s+/g, " ").slice(0, 260)}`;
+          })
+          .join("\n")
+      : "(none)";
+
+  const ciBlock = ciLogs.length > 0 ? ciLogs.join("\n\n").slice(0, 3500) : "(no CI failure log captured)";
+  const missionScope = config.github.autoPush && config.github.autoMerge ? "merge" : "pr";
+  const conductorKind = config.github.hideConductorKind ?? "codex";
+  const checkerAgent = conductorKind === "codex" ? "claude" : "codex";
+  const pushRule = config.github.autoPush
+    ? `Push verified fix commits directly to origin branch '${headRefName}' using normal non-force push ('git push origin HEAD:${headRefName}'). NEVER use --force or --force-with-lease, NEVER rebase, and NEVER push to '${baseRefName}'.`
+    : `autoPush=false: Keep verified fix commits in local branch/worktree and DO NOT push to origin.`;
+
+  return [
+    `# Autoloop Hide Mission Conductor Task: ${repo} PR #${prNum}`,
+    `You are running INSIDE a clean Hide worktree pane for '${repoCfg?.localPath ?? process.cwd()}' as Mission Conductor.`,
+    "CRITICAL CONTRACT: Do NOT ask 'Hide 미션으로 진행할까요?' or wait for permission to start. Create and start a native Hide Mission immediately!",
+    `NOTE ON CONDUCTOR WORKTREE: You are on a clean temporary conductor branch worktree; always set "destination": "${baseRefName}" explicitly in your plan.json so changes and checks target '${baseRefName}' cleanly without root checkout interference.`,
+    "",
+    "## Target Pull Request",
+    `- Repository: ${repo} (PR #${prNum}: ${String(item.payload.url ?? "")})`,
+    `- Branch: ${headRefName} -> ${baseRefName} (head ${headRefOid.slice(0, 12)})`,
+    `- Trigger Issues: ${triggerReason}`,
+    `- Configured Local Test Command: ${testCommand || "(none configured — inspect repo test scripts/packages touched)"}`,
+    "",
+    "## Unresolved Review Threads / Findings",
+    threadBlock,
+    "",
+    "## Failed CI Excerpts",
+    ciBlock,
+    "",
+    "## Step-by-step Conductor Workflow (`hide mission` with Headless Fallback)",
+    "1. Run `gh auth status` to verify GitHub permissions (never proceed with GitHub writes if auth fails).",
+    `2. Attempt native Hide Mission first: \`hide mission create --title "PR #${prNum} 수정·검증 (${repoShort})" --scope ${missionScope} --cap 4\``,
+    `   - **PATH A (UI Renderer Connected — \`hide mission create\` succeeds)**:`,
+    `     a) Write plan JSON (destination="${baseRefName}", strength="normal", 1 change node \`fix-pr-${prNum}\` with delivery="pr", cross-model checks \`review\` & \`verify\` by \`${checkerAgent}\`, clear criteria & steps) and run \`hide mission plan --file ...\` then \`hide mission start\`.`,
+    `     b) Start Worker inside isolated PR worktree via \`hide agent spawn --parent here --intent <mission-id>:fix-pr-${prNum} --name w-pr${prNum} --kind codex --repo ${repoCfg?.localPath ?? "."} --branch ${headRefName} --path ${join(config.stateDir, "worktrees", `hide-pr-${prNum}-${item.id.slice(-4)}`)} --brief-file ...\`, and attach existing PR: \`hide mission node fix-pr-${prNum} --agent-id <worker-id> --pr ${prNum} --branch ${headRefName}\`.`,
+    `     c) Worker runs steps below, commits, pushes cleanly, and Checker records \`review\`/\`verify\` on \`--commit <newSha>\`; Hide wakes workers up to 2 rounds; close mission (\`hide mission close --as done --report ...\`).`,
+    `   - **PATH B (Headless \`clients 0\` Fallback — \`hide mission create\` returns \`mission_projects_loading\` or \`renderer_unavailable\`)**:`,
+    `     Do NOT abort! Immediately perform Direct PR Remediation directly inside your current clean Hide worktree pane, then hand CI/auto-merge off to autoloop via \`AUTOLOOP_VERIFY: PASS\`:`,
+    `     a) Sync worktree to PR head: \`git fetch origin pull/${prNum}/head:pr-${prNum}-head && git checkout -B ${headRefName} pr-${prNum}-head\`.`,
+    `     b) If conflicting with \`origin/${baseRefName}\`, resolve cleanly via \`git merge origin/${baseRefName}\` (NO rebase).`,
+    `     c) Fix ONLY the root trigger cause(s) above (failing CI check / dependency audit / unresolved review threads / regression test).`,
+    `     d) Run local verification (${testCommand || "re-run the failing check/test command locally cleanly; install/link dependencies inside this isolated worktree only if missing, and clean untracked caches before commit"}).`,
+    `     e) Verify ZERO hold directives exist, commit minimal clean fix on \`${headRefName}\`, and ${pushRule}`,
+    `     f) For unresolved review threads that your pushed commit fixes: post concise reply referencing new commit SHA and resolve ONLY verified-fixed threads; escalate ambiguous design/policy questions instead of guessing.`,
+    "3. Cap automated fix rounds cleanly: if unfixable locally, do NOT push partial/broken commits — emit `AUTOLOOP_VERIFY: BLOCK - <exact reason>`.",
+    "",
+    "## Strict Fail-Closed Safety Rules",
+    "- NEVER force-push, rebase shared PR history, push to base branch, or use `gh pr merge --admin`.",
+    "- NEVER remove or override explicit hold directives (`Draft:`, `WIP:`, `[시험]`, `병합 금지`, `## HOLD`, `Do not ready, merge, deploy`). If a hold exists, leave the PR unmerged and close with `AUTOLOOP_VERIFY: BLOCK - explicit hold`.",
+    config.github.autoMerge
+      ? `- Merge rule: In Path A (\`scope='merge'\`), merge ONLY when PR is OPEN/non-Draft/CLEAN, 0 unresolved threads, 0 failing/pending checks, Codex unresolved=false, cross-review PASS, and NO hold exists using \`gh pr merge ${prNum} -R ${repo} --squash --match-head-commit <newSha>\`. In Path B (after pushing a new commit while GitHub CI is pending/re-running), do NOT bypass CI — emit \`AUTOLOOP_VERIFY: PASS\` so autoloop awaits CI completion and performs final verification + squash merge.`
+      : `- Do NOT run \`gh pr merge\` because autoMerge is disabled; leave PR ready and verified.`,
+    `- Final output line MUST be either \`AUTOLOOP_VERIFY: PASS - <summary>\` or \`AUTOLOOP_VERIFY: BLOCK - <reason>\`.`,
+  ].join("\n");
+}
 
 export interface OrchestratorDeps {
   config: AutoloopConfig;
@@ -134,6 +231,244 @@ export class AutoloopOrchestrator {
     return destPath;
   }
 
+  private async maybeAutoMergeVerifiedPr(params: {
+    run: WorkRun;
+    item: WorkItem;
+    outcome: "completed" | "blocked" | "failed";
+    summary: string;
+    excerpt: string;
+    receiptJsonPath: string | null;
+    now: number;
+  }): Promise<{
+    action: "not_applicable" | "merged" | "held" | "requeue" | "merge_failed";
+    outcome: "completed" | "blocked" | "failed";
+    summary: string;
+  }> {
+    const { run, item, outcome, summary, excerpt, receiptJsonPath, now } = params;
+    if (
+      outcome !== "completed" ||
+      item.track !== "github" ||
+      (item.kind !== "pr_inspect" && item.kind !== "pr_fix") ||
+      !this.deps.config.github.autoMerge ||
+      this.deps.config.agentBackend.dryDispatch ||
+      !item.repo
+    ) {
+      return { action: "not_applicable", outcome, summary };
+    }
+
+    const prNum = typeof item.payload.prNumber === "number" ? item.payload.prNumber : null;
+    if (!prNum) {
+      return { action: "not_applicable", outcome, summary };
+    }
+
+    let expectedHeadSha = item.headSha;
+    let localVerifyPassed: boolean | null = null;
+    let aiReviewVerdict: "PASS" | "BLOCK" | null = null;
+    let aiReviewReason: string | null = null;
+
+    if (receiptJsonPath && existsSync(receiptJsonPath)) {
+      try {
+        const parsed = JSON.parse(readFileSync(receiptJsonPath, "utf-8")) as {
+          details?: Record<string, unknown>;
+        };
+        const d = parsed.details;
+        if (d) {
+          if (typeof d.headSha === "string" && d.headSha.trim()) {
+            expectedHeadSha = d.headSha.trim();
+          }
+          if (typeof d.localVerifyPassed === "boolean") {
+            localVerifyPassed = d.localVerifyPassed;
+          }
+          if (d.aiReviewVerdict === "PASS" || d.aiReviewVerdict === "BLOCK") {
+            aiReviewVerdict = d.aiReviewVerdict;
+          }
+          if (typeof d.aiReviewReason === "string" && d.aiReviewReason.trim()) {
+            aiReviewReason = d.aiReviewReason.trim();
+          }
+        }
+      } catch {
+        // Fail closed when receipt JSON cannot be parsed
+      }
+    } else if (run.backend === "hide") {
+      const verifyMatches = [...excerpt.matchAll(/AUTOLOOP_VERIFY:\s*(PASS|BLOCK)\b/gi)];
+      const lastVerify = verifyMatches.slice(-1)[0]?.[1]?.toUpperCase();
+      if (lastVerify === "PASS" || lastVerify === "BLOCK") {
+        aiReviewVerdict = lastVerify;
+      }
+      const localMatch = [...excerpt.matchAll(/AUTOLOOP_LOCAL_VERIFY:\s*(PASS|FAIL)\b/gi)]
+        .slice(-1)[0]?.[1]
+        ?.toUpperCase();
+      if (localMatch === "PASS") localVerifyPassed = true;
+      else if (localMatch === "FAIL") localVerifyPassed = false;
+    }
+
+    const repoCfg = findRepoConfig(this.deps.config, item.repo);
+    const hasLocalTestCommand = Boolean(
+      (typeof item.payload.testCommand === "string" && item.payload.testCommand.trim()) ||
+        repoCfg?.testCommand,
+    );
+    const aiReviewRequired = this.deps.config.hub.aiWorkerEnabled || run.backend === "hide";
+
+    const readiness = await this.deps.gh.inspectPrMergeReadiness(item.repo, prNum);
+    const decision = evaluatePrAutoMergeEligibility(readiness, {
+      expectedHeadSha,
+      hasLocalTestCommand,
+      localVerifyPassed,
+      aiReviewVerdict,
+      aiReviewRequired,
+    });
+
+    if (!decision.eligible) {
+      if (decision.reason === "already_merged_remotely") {
+        this.deps.store.audit(
+          "pr.auto_merged_by_hide_mission",
+          item.id,
+          {
+            repo: item.repo,
+            prNumber: prNum,
+            headRefOid: readiness.headRefOid,
+            baseRefName: readiness.baseRefName,
+            url: readiness.url,
+          },
+          now,
+        );
+        return {
+          action: "merged",
+          outcome: "completed",
+          summary: `Verified ${item.repo} #${prNum} merged cleanly via Hide mission -> ${readiness.baseRefName} (@ ${readiness.headRefOid.slice(0, 8)})`,
+        };
+      }
+      if (decision.reason === "head_sha_mismatch" && item.kind === "pr_fix" && readiness.state === "OPEN") {
+        const localAvailable = Boolean(repoCfg?.localPath && existsSync(repoCfg.localPath));
+        this.deps.store.enqueueWorkItem(
+          {
+            dedupeKey: `gh:pr_inspect:${item.repo}#${prNum}:${readiness.headRefOid.slice(0, 12)}`,
+            track: "github",
+            kind: "pr_inspect",
+            source: "github",
+            repo: item.repo,
+            targetRef: `pr#${prNum}`,
+            headSha: readiness.headRefOid,
+            title: `[PR Inspect] ${item.repo} #${prNum}: ${readiness.title.slice(0, 80)}`,
+            description: [
+              `PR: ${readiness.url}`,
+              `Branch: ${readiness.headRefName} -> ${readiness.baseRefName} (head ${readiness.headRefOid.slice(0, 10)})`,
+              repoCfg?.testCommand ? `Configured Test Cmd: ${repoCfg.testCommand}` : "",
+              "Independent post-fix inspection: inspect diff, checks, and holds on newly pushed commit; emit AUTOLOOP_VERIFY: PASS or BLOCK.",
+            ]
+              .filter(Boolean)
+              .join("\n"),
+            payload: {
+              url: readiness.url,
+              prNumber: prNum,
+              headRefName: readiness.headRefName,
+              baseRefName: readiness.baseRefName,
+              headRefOid: readiness.headRefOid,
+              localPath: localAvailable ? repoCfg?.localPath : null,
+              testCommand: repoCfg?.testCommand ?? "",
+              preferHide: false,
+            },
+            priority: 65,
+          },
+          now,
+        );
+        this.deps.store.audit(
+          "pr.fix_pushed",
+          item.id,
+          { repo: item.repo, prNumber: prNum, prevSha: expectedHeadSha, newSha: readiness.headRefOid },
+          now,
+        );
+        return {
+          action: "held",
+          outcome: "completed",
+          summary: `Hide fix pushed commit ${readiness.headRefOid.slice(0, 8)}; scheduled independent pr_inspect gate`,
+        };
+      }
+      if (
+        decision.reason === "ai_review_blocked" &&
+        readiness.headRefOid &&
+        !/unparseable|ai reviewer failed/i.test(aiReviewReason ?? "")
+      ) {
+        this.deps.store.setCursor(
+          `gh:ai_block:${item.repo}#${prNum}`,
+          { headRefOid: readiness.headRefOid, reason: aiReviewReason ?? "ai_review_blocked" },
+          now,
+        );
+      }
+      if (decision.pendingCi && item.attempts < item.maxAttempts) {
+        this.deps.store.audit(
+          "pr.auto_merge_deferred",
+          item.id,
+          { repo: item.repo, prNumber: prNum, reason: decision.reason },
+          now,
+        );
+        return {
+          action: "requeue",
+          outcome: "completed",
+          summary: `Waiting on CI checks (${decision.reason}); re-queued`,
+        };
+      }
+      this.deps.store.audit(
+        "pr.auto_merge_skipped",
+        item.id,
+        { repo: item.repo, prNumber: prNum, headRefOid: readiness.headRefOid, reason: decision.reason },
+        now,
+      );
+      return {
+        action: "held",
+        outcome: "completed",
+        summary: `${summary} | Auto-merge held (${decision.reason})`,
+      };
+    }
+
+    const mergeRes = await this.deps.gh.mergePr(
+      item.repo,
+      prNum,
+      readiness.headRefOid,
+      decision.mergeMethod!,
+    );
+    if (!mergeRes.ok) {
+      const errText = mergeRes.error ?? mergeRes.output ?? "gh pr merge failed";
+      this.deps.store.audit(
+        "pr.auto_merge_failed",
+        item.id,
+        {
+          repo: item.repo,
+          prNumber: prNum,
+          headRefOid: readiness.headRefOid,
+          method: decision.mergeMethod,
+          error: errText,
+        },
+        now,
+      );
+      return {
+        action: "merge_failed",
+        outcome: "blocked",
+        summary: `Verified ${item.repo} #${prNum}, but merge failed: ${errText.slice(0, 180)}`,
+      };
+    }
+
+    const reasonSuffix = aiReviewReason ? `: ${aiReviewReason}` : "";
+    this.deps.store.audit(
+      "pr.auto_merged",
+      item.id,
+      {
+        repo: item.repo,
+        prNumber: prNum,
+        headRefOid: readiness.headRefOid,
+        baseRefName: readiness.baseRefName,
+        method: decision.mergeMethod,
+        url: readiness.url,
+      },
+      now,
+    );
+    return {
+      action: "merged",
+      outcome: "completed",
+      summary: `Auto-merged ${item.repo} #${prNum} -> ${readiness.baseRefName} (${decision.mergeMethod} @ ${readiness.headRefOid.slice(0, 8)})${reasonSuffix}`,
+    };
+  }
+
   private async finalizeRunOutcome(params: {
     run: WorkRun;
     item: WorkItem;
@@ -142,6 +477,7 @@ export class AutoloopOrchestrator {
     excerpt: string;
     exitCode: number;
     evidencePath: string | null;
+    receiptJsonPath?: string | null;
     now: number;
     hideConnectedAct: boolean;
   }): Promise<{ completed: number; failed: number; blocked: number }> {
@@ -166,20 +502,49 @@ export class AutoloopOrchestrator {
       return { completed: 0, failed: 1, blocked: 0 };
     }
 
+    const mergeResult = await this.maybeAutoMergeVerifiedPr({
+      run,
+      item,
+      outcome,
+      summary,
+      excerpt,
+      receiptJsonPath: params.receiptJsonPath ?? null,
+      now,
+    });
+
+    if (mergeResult.action === "requeue") {
+      this.deps.store.updateRun(run.runId, {
+        status: "completed",
+        exitCode,
+        endedAt: now,
+        outputExcerpt: excerpt,
+      });
+      this.deps.store.finishWorkItem(
+        item.id,
+        "queued",
+        { summary: mergeResult.summary, evidencePath, nextRetryAt: now + 60_000 },
+        now,
+      );
+      return { completed: 0, failed: 0, blocked: 0 };
+    }
+
+    const finalOutcome = mergeResult.outcome;
+    const finalSummary = mergeResult.summary;
+
     this.deps.store.updateRun(run.runId, {
-      status: outcome,
+      status: finalOutcome,
       exitCode,
       endedAt: now,
       outputExcerpt: excerpt,
     });
     this.deps.store.finishWorkItem(
       item.id,
-      outcome,
-      { summary, evidencePath },
+      finalOutcome,
+      { summary: finalSummary, evidencePath },
       now,
     );
 
-    if (outcome === "completed") {
+    if (finalOutcome === "completed") {
       this.moveBacklogFile(item, "doneDir");
     } else {
       this.moveBacklogFile(item, "blockedDir");
@@ -193,9 +558,9 @@ export class AutoloopOrchestrator {
           itemId: item.id,
           runId: run.runId,
           track: item.track,
-          eventKind: `run.${outcome}`,
+          eventKind: `run.${finalOutcome}`,
           payload: {
-            summary,
+            summary: finalSummary,
             evidencePath,
             excerpt: excerpt.slice(-600),
           },
@@ -207,8 +572,8 @@ export class AutoloopOrchestrator {
         this.deps.store,
         item,
         {
-          outcome,
-          summary,
+          outcome: finalOutcome,
+          summary: finalSummary,
           detailsText: excerpt,
           rawFilePath: raw.filePath,
         },
@@ -218,9 +583,9 @@ export class AutoloopOrchestrator {
     }
 
     return {
-      completed: outcome === "completed" ? 1 : 0,
-      failed: outcome === "failed" ? 1 : 0,
-      blocked: outcome === "blocked" ? 1 : 0,
+      completed: finalOutcome === "completed" ? 1 : 0,
+      failed: finalOutcome === "failed" ? 1 : 0,
+      blocked: finalOutcome === "blocked" ? 1 : 0,
     };
   }
 
@@ -241,28 +606,94 @@ export class AutoloopOrchestrator {
       if (!item) continue;
 
       if (run.backend === "hide" && run.hideAgentId) {
+        const isMissionConductor = item.payload.hideMode === "mission_conductor";
+        if (isMissionConductor) {
+          this.deps.store.extendWorkItemLease(item.id, this.deps.config.leaseSeconds, now);
+        }
         const shown = await this.deps.hide.agentShow(run.hideAgentId);
         if (!shown.ok) {
           continue;
         }
-        const isTerminal =
-          shown.lifecycle === "ended" ||
-          shown.lifecycle === "closed" ||
-          (shown.activity === "stopped" && now - run.startedAt >= 12_000) ||
-          Boolean(shown.waitingCause && now - run.startedAt >= 12_000);
+
+        let isTerminal = false;
+        let prefetchedText: string | null = null;
+        if (isMissionConductor) {
+          const repoProject = findRepoConfig(this.deps.config, item.repo)?.localPath ?? run.cwd;
+          const openMissions = this.deps.hide.hasOpenMissionForProject(repoProject);
+          const elapsedMs = now - run.startedAt;
+          const hardTimeout = elapsedMs >= 45 * 60_000;
+          let hasVerifyMarker = false;
+          if (!openMissions.open && (shown.activity === "stopped" || Boolean(shown.waitingCause)) && elapsedMs >= 15_000) {
+            const peek = await this.deps.hide.agentRead(shown.resolvedId ?? run.hideAgentId, 160);
+            prefetchedText = peek.text;
+            hasVerifyMarker = /AUTOLOOP_VERIFY:\s*(PASS|BLOCK)\b/i.test(peek.text);
+          }
+          const settledStopped =
+            !openMissions.open &&
+            (hasVerifyMarker ||
+              ((shown.activity === "stopped" ||
+                shown.lifecycle === "asleep" ||
+                Boolean(shown.waitingCause)) &&
+                elapsedMs >= 120_000));
+          isTerminal =
+            shown.lifecycle === "ended" ||
+            shown.lifecycle === "closed" ||
+            settledStopped ||
+            hardTimeout;
+        } else {
+          isTerminal =
+            shown.lifecycle === "ended" ||
+            shown.lifecycle === "closed" ||
+            (shown.activity === "stopped" && now - run.startedAt >= 12_000) ||
+            Boolean(shown.waitingCause && now - run.startedAt >= 12_000);
+        }
         if (!isTerminal) {
           continue;
         }
         const resolvedId = shown.resolvedId ?? run.hideAgentId;
-        const readOut = await this.deps.hide.agentRead(resolvedId, 160);
+        const readOut =
+          prefetchedText !== null ? { ok: true, text: prefetchedText } : await this.deps.hide.agentRead(resolvedId, 160);
         const excerpt = readOut.text.slice(-1500);
         if (shown.lifecycle === "running" || shown.lifecycle === "asleep") {
           await this.deps.hide.agentEnd(resolvedId);
         }
-        const outcome: "completed" | "blocked" | "failed" = shown.waitingCause ? "blocked" : "completed";
-        const summary = shown.waitingCause
-          ? `Hide agent waiting (${shown.waitingCause})`
-          : `Finished via Hide (${run.workerName})`;
+        if (/mission_projects_loading|renderer_unavailable/i.test(excerpt)) {
+          this.deps.store.upsertGap(
+            {
+              gapKey: "hide-mission-requires-ui-renderer",
+              category: "hide",
+              severity: "high",
+              title: "Hide `hide mission create` requires active UI renderer (`clients > 0`)",
+              symptom: "Agent inside Hide pane received `mission_projects_loading` / `renderer_unavailable` while `clients 0`.",
+              rootCause: "Hide desktop/renderer project loader couples `hide mission` commands to an active UI window client.",
+              option1Workaround: "Conductor brief seamlessly switches to Direct Hide-Pane PR Fix Mode when `mission_projects_loading` or `renderer_unavailable` occurs.",
+              option2Requirement: "Decouple mission creation & project loading from Electron/browser renderer presence so headless 24h missions run at `clients 0`.",
+              status: "mitigated",
+            },
+            now,
+          );
+        }
+        const verifyMatch = [...excerpt.matchAll(/AUTOLOOP_VERIFY:\s*(PASS|BLOCK)\b(?:\s*-\s*([^\n\r]+))?/gi)].slice(-1)[0];
+        const explicitVerdict = verifyMatch?.[1]?.toUpperCase();
+        const explicitReason = verifyMatch?.[2]?.trim();
+        const outcome: "completed" | "blocked" | "failed" =
+          explicitVerdict === "PASS"
+            ? "completed"
+            : explicitVerdict === "BLOCK"
+              ? "blocked"
+              : shown.waitingCause
+                ? "blocked"
+                : "completed";
+        const summary =
+          explicitVerdict === "PASS"
+            ? `Hide Conductor verified PASS (${run.workerName})${explicitReason ? `: ${explicitReason.slice(0, 140)}` : ""}`
+            : explicitVerdict === "BLOCK"
+              ? `Hide Conductor blocked (${explicitReason?.slice(0, 160) ?? shown.waitingCause ?? "hold"})`
+              : shown.waitingCause
+                ? `Hide agent waiting (${shown.waitingCause})`
+                : isMissionConductor
+                  ? `Hide Mission Conductor finished (${run.workerName})`
+                  : `Finished via Hide (${run.workerName})`;
         if (run.receiptPath) {
           writeFileSync(
             run.receiptPath,
@@ -300,23 +731,22 @@ export class AutoloopOrchestrator {
             const out = parsed.outcome ?? "completed";
             const mdFallback = run.receiptPath.replace(/\.json$/, ".md");
             const fallbackEvidence = existsSync(mdFallback) ? mdFallback : run.receiptPath;
-            this.deps.store.updateRun(run.runId, { status: out, endedAt: now });
-            this.deps.store.finishWorkItem(
-              item.id,
-              out,
-              { summary: parsed.summary ?? "Completed before handle disappeared", evidencePath: fallbackEvidence },
+            const counts = await this.finalizeRunOutcome({
+              run,
+              item,
+              outcome: out,
+              summary: parsed.summary ?? "Completed before handle disappeared",
+              excerpt: parsed.summary ?? "",
+              exitCode: out === "completed" ? 0 : 1,
+              evidencePath: fallbackEvidence,
+              receiptJsonPath: run.receiptPath,
               now,
-            );
+              hideConnectedAct,
+            });
             reconciled++;
-            if (out === "completed") {
-              this.moveBacklogFile(item, "doneDir");
-              completed++;
-            } else if (out === "blocked") {
-              this.moveBacklogFile(item, "blockedDir");
-              blocked++;
-            } else {
-              failed++;
-            }
+            completed += counts.completed;
+            failed += counts.failed;
+            blocked += counts.blocked;
           }
           continue;
         }
@@ -366,6 +796,7 @@ export class AutoloopOrchestrator {
           excerpt,
           exitCode: term.exit_code ?? (outcome === "completed" ? 0 : 1),
           evidencePath,
+          receiptJsonPath: run.receiptPath,
           now,
           hideConnectedAct,
         });
@@ -459,18 +890,60 @@ export class AutoloopOrchestrator {
 
       let backendUsed: ExecutionBackend = "hc";
       if (prefersHide) {
+        const isMissionConductor = leased.payload.hideMode === "mission_conductor";
+        if (isMissionConductor) {
+          const openForRepo = this.deps.hide.hasOpenMissionForProject(hideRepoPath);
+          const siblingConductorRunning = this.deps.store
+            .listActiveRuns()
+            .some((r) => {
+              if (r.backend !== "hide") return false;
+              const siblingItem = this.deps.store.getWorkItem(r.workItemId);
+              return siblingItem?.payload.hideMode === "mission_conductor" && siblingItem?.repo === leased.repo;
+            });
+          if (openForRepo.open || siblingConductorRunning) {
+            const waitLabel = openForRepo.open
+              ? `open Hide mission (${openForRepo.missionIds.join(",")})`
+              : "active Hide Conductor in repo";
+            this.deps.store.requeueDeferredWorkItem(
+              leased.id,
+              now + 60_000,
+              `Deferred awaiting ${waitLabel} on ${hideRepoPath}`,
+              now,
+            );
+            continue;
+          }
+        }
+
+        const prTag = typeof leased.payload.prNumber === "number" ? `pr${leased.payload.prNumber}` : leased.id.slice(-6);
+        const baseHideName = isMissionConductor ? `al-c-${prTag}-${runId.slice(-4)}` : workerName;
+        const liveAgents = await this.deps.hide.listLiveAgentNames(hideRepoPath);
+        const spawnName = liveAgents.names.has(baseHideName)
+          ? `${baseHideName}-${crypto.randomUUID().slice(0, 3)}`
+          : baseHideName;
+
         const briefFile = join(receiptsDir, `${leased.id}-brief.md`);
-        writeFileSync(briefFile, `${leased.title}\n\n${leased.description}\n`, "utf-8");
+        const briefContent = isMissionConductor
+          ? buildHideConductorBrief(leased, repoCfg, this.deps.config)
+          : `${leased.title}\n\n${leased.description}\n`;
+        writeFileSync(briefFile, briefContent, "utf-8");
+
         const isGitRepo = existsSync(join(hideRepoPath, ".git"));
-        const hideBranch = isGitRepo ? `autoloop/${leased.id.slice(-8)}-${runId.slice(-4)}` : undefined;
+        // Hide requires --branch (& --path) for every Git repository checkout; Conductor gets its own clean branch & sets destination in plan.json
+        const hideBranch = isGitRepo
+          ? isMissionConductor
+            ? `autoloop/cond-${prTag}-${runId.slice(-4)}`
+            : `autoloop/${leased.id.slice(-8)}-${runId.slice(-4)}`
+          : undefined;
         const hideWorktree = isGitRepo
           ? join(this.deps.config.stateDir, "worktrees", `${leased.id}-${runId.slice(-4)}`)
           : undefined;
+        const hideKind = isMissionConductor ? (this.deps.config.github.hideConductorKind ?? "codex") : "codex";
+
         const spawn = await this.deps.hide.spawnAgent({
           repoPath: hideRepoPath,
-          name: workerName,
+          name: spawnName,
           intent: `${leased.id}:${runId}`,
-          kind: "codex",
+          kind: hideKind,
           briefFile,
           branch: hideBranch,
           worktreePath: hideWorktree,
@@ -482,7 +955,7 @@ export class AutoloopOrchestrator {
             runId,
             workItemId: leased.id,
             backend: "hide",
-            workerName,
+            workerName: spawnName,
             terminalId: null,
             hideMissionId: null,
             hideAgentId: spawn.agentId ?? null,
