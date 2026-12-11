@@ -1,4 +1,5 @@
 import { basename } from "node:path";
+import { buildWorkerSandboxEnv } from "./sandbox.ts";
 
 export function isOmoBinary(plannerBin: string): boolean {
   const name = basename(plannerBin).toLowerCase();
@@ -118,7 +119,7 @@ async function spawnAiOnce(
 ): Promise<{ exitCode: number; stdout: string; stderr: string; ok: boolean; output: string }> {
   const proc = Bun.spawn([bin, ...args], {
     cwd,
-    env: { ...process.env, HOME: "/home/jm", NO_COLOR: "1" },
+    env: buildWorkerSandboxEnv(),
     stdout: "pipe",
     stderr: "pipe",
   });

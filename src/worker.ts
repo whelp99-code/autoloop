@@ -7,6 +7,7 @@ import { runAiCliPrompt, stripOmoBalanceBanner } from "./ai.ts";
 import { loadConfig } from "./config.ts";
 import { appendRawRecord, buildKnowledgeContextSnippet, truncateExcerpt } from "./knowledge.ts";
 import { dependencyInstallCommand, pathWithRepoNode } from "./node-runtime.ts";
+import { buildWorkerSandboxEnv } from "./sandbox.ts";
 import { AutoloopStore } from "./store.ts";
 import { chunkPrDiff, detectPrHoldReason, evaluatePrAutoMergeEligibility } from "./tracks/github.ts";
 
@@ -46,19 +47,11 @@ async function execShell(
   timeoutMs = 180_000,
   maxStdout = 8000,
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
-  const fastTmpDir =
-    existsSync("/dev/shm") && (!process.env.TMPDIR || process.env.TMPDIR.includes(".bot-tmp"))
-      ? "/dev/shm"
-      : process.env.TMPDIR;
   const proc = Bun.spawn(["bash", "-lc", command], {
     cwd,
-    env: {
-      ...process.env,
-      HOME: "/home/jm",
-      NO_COLOR: "1",
-      PATH: pathWithRepoNode(cwd),
-      ...(fastTmpDir ? { TMPDIR: fastTmpDir } : {}),
-    },
+    env: buildWorkerSandboxEnv({
+      pathOverride: pathWithRepoNode(cwd),
+    }),
     stdout: "pipe",
     stderr: "pipe",
   });

@@ -126,7 +126,9 @@ export class SystemdHealthAdapter {
           detail: "herdr bridge adapter or paneId not configured",
         };
       }
-      const res = await this.herdr.checkPaneProcess(target.paneId, target.expectedCmd);
+      const res = await this.herdr.checkPaneProcess(target.paneId, target.expectedCmd, {
+        cwd: target.cwd,
+      });
       return {
         targetId: target.id,
         healthy: res.healthy,
@@ -149,6 +151,8 @@ export class SystemdHealthAdapter {
       "show",
       unit,
       "-p",
+      "LoadState",
+      "-p",
       "ActiveState",
       "-p",
       "SubState",
@@ -156,7 +160,6 @@ export class SystemdHealthAdapter {
       "MainPID",
       "-p",
       "NRestarts",
-      "--value",
     ]);
 
     if (show.exitCode !== 0) {
@@ -168,10 +171,43 @@ export class SystemdHealthAdapter {
       };
     }
 
-    const [activeState = "", subState = "", _pid = "0", nRestartsRaw = "0"] = show.stdout
+    const rawLines = show.stdout
       .trim()
-      .split("\n");
+      .split("\n")
+      .map((l) => l.trim())
+      .filter(Boolean);
+    let loadState = "";
+    let activeState = "";
+    let subState = "";
+    let nRestartsRaw = "0";
+
+    if (rawLines.some((l) => l.includes("="))) {
+      const kv = new Map<string, string>();
+      for (const line of rawLines) {
+        const eq = line.indexOf("=");
+        if (eq > 0) kv.set(line.slice(0, eq), line.slice(eq + 1));
+      }
+      loadState = kv.get("LoadState") ?? "";
+      activeState = kv.get("ActiveState") ?? "";
+      subState = kv.get("SubState") ?? "";
+      nRestartsRaw = kv.get("NRestarts") ?? "0";
+    } else {
+      // Backwards-compatible fallback for positional mock outputs
+      [activeState = "", subState = "", , nRestartsRaw = "0", loadState = ""] = rawLines;
+    }
+
     const nRestarts = Number.parseInt(nRestartsRaw, 10) || 0;
+    if (loadState === "masked") {
+      return {
+        targetId: target.id,
+        healthy: false,
+        suppressed: true,
+        detail: "systemd=masked (intentionally disabled)",
+        activeState,
+        subState,
+        nRestarts,
+      };
+    }
     const details: string[] = [`systemd=${activeState}/${subState}`, `restarts=${nRestarts}`];
 
     let healthy = activeState === "active";

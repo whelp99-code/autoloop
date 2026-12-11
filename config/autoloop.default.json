@@ -34,9 +34,9 @@
     "botPanes": [
       {
         "id": "gajaegun",
-        "paneId": "w2:p1",
-        "expectedCmd": "gjc",
-        "cwd": "/home/jm/projects/gajaegun"
+        "paneId": "w12:p1",
+        "expectedCmd": "gajaegun",
+        "cwd": "/home/jm/.gajaegun/gajaeway/workspace"
       },
       {
         "id": "dinobot",
@@ -46,19 +46,19 @@
       },
       {
         "id": "omonyang",
-        "paneId": "w14:p2",
+        "paneId": "w14:p4",
         "expectedCmd": "오모냥",
         "cwd": "/home/jm/.omo/omonyang"
       },
       {
         "id": "dori",
-        "paneId": "wW:p1",
+        "paneId": "wX:p1",
         "expectedCmd": "dori",
         "cwd": "/home/jm/.dori"
       },
       {
         "id": "superdori",
-        "paneId": "w11:p1",
+        "paneId": "w16:p1",
         "expectedCmd": "superagent",
         "cwd": "/home/jm/superagent-work"
       }
@@ -282,8 +282,9 @@
       {
         "id": "ovis-dori",
         "kind": "ovis_pane",
-        "paneId": "wW:p1",
+        "paneId": "wX:p1",
         "expectedCmd": "dori",
+        "cwd": "/home/jm/.dori",
         "owner": "legacy-bot",
         "autoRestart": false,
         "disableSentinel": "/home/jm/.omo/omonyang/recovery-dori.disabled"
@@ -291,8 +292,9 @@
       {
         "id": "ovis-omonyang",
         "kind": "ovis_pane",
-        "paneId": "w14:p2",
+        "paneId": "w14:p4",
         "expectedCmd": "오모냥",
+        "cwd": "/home/jm/.omo/omonyang",
         "owner": "legacy-bot",
         "autoRestart": false,
         "disableSentinel": "/home/jm/.omo/omonyang/recovery-omonyang.disabled"
@@ -302,6 +304,7 @@
         "kind": "ovis_pane",
         "paneId": "wG:p1",
         "expectedCmd": "dinobot",
+        "cwd": "/home/jm/.dinobot",
         "owner": "legacy-bot",
         "autoRestart": false,
         "disableSentinel": "/home/jm/.omo/omonyang/recovery-dino.disabled"
@@ -309,17 +312,19 @@
       {
         "id": "ovis-gajaegun",
         "kind": "ovis_pane",
-        "paneId": "w2:p1",
-        "expectedCmd": "gjc",
+        "paneId": "w12:p1",
+        "expectedCmd": "gajaegun",
+        "cwd": "/home/jm/.gajaegun/gajaeway/workspace",
         "owner": "legacy-bot",
         "autoRestart": false,
         "disableSentinel": "/home/jm/.omo/omonyang/recovery-gajaeway.disabled"
       },
       {
         "id": "ovis-superdori",
-        "paneId": "w11:p1",
+        "paneId": "w16:p1",
         "kind": "ovis_pane",
         "expectedCmd": "superagent",
+        "cwd": "/home/jm/superagent-work",
         "owner": "legacy-bot",
         "autoRestart": false
       }

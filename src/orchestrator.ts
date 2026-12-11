@@ -8,7 +8,13 @@ import type { SlackReadAdapter } from "./adapters/slack.ts";
 import type { SystemdHealthAdapter } from "./adapters/systemd.ts";
 import { ensureHubSession } from "./hub.ts";
 import { repoNodeBinDir } from "./node-runtime.ts";
-import { recordBridgeRuntimeGaps, seedInitialGaps, writeImprovementsFile } from "./improvements.ts";
+import {
+  normalizeHideSpawnReason,
+  recordBridgeRuntimeGaps,
+  seedInitialGaps,
+  writeImprovementsFile,
+} from "./improvements.ts";
+import { pruneStaleWorktrees } from "./worktree-gc.ts";
 import { appendRawRecord, distillKnowledgeFromItem, maybeSyncKnowledgeToHideMemory } from "./knowledge.ts";
 import { writeStatusReport } from "./report.ts";
 import type { AutoloopStore } from "./store.ts";
@@ -705,9 +711,39 @@ export class AutoloopOrchestrator {
     let failed = 0;
     let blocked = 0;
 
+    let hcReachableCache: boolean | null = null;
+    const isHcReachable = async (): Promise<boolean> => {
+      if (hcReachableCache === null) {
+        const ping = await this.deps.hc.ping();
+        hcReachableCache = ping.ok;
+      }
+      return hcReachableCache;
+    };
+    const terminalItemStates = new Set(["completed", "failed", "blocked", "cancelled"]);
+
     for (const run of active) {
       const item = this.deps.store.getWorkItem(run.workItemId);
-      if (!item) continue;
+      if (!item) {
+        this.deps.store.updateRun(run.runId, {
+          status: "failed",
+          endedAt: now,
+          errorMessage: "Orphaned run: parent work item missing",
+        });
+        reconciled++;
+        continue;
+      }
+
+      if (terminalItemStates.has(item.state)) {
+        const runStatus =
+          item.state === "completed" ? "completed" : item.state === "blocked" ? "blocked" : "failed";
+        this.deps.store.updateRun(run.runId, {
+          status: runStatus,
+          endedAt: now,
+          errorMessage: `Closed stale run after work item became ${item.state}`,
+        });
+        reconciled++;
+        continue;
+      }
 
       if (run.backend === "hide" && run.hideAgentId) {
         const isMissionConductor = item.payload.hideMode === "mission_conductor";
@@ -848,6 +884,23 @@ export class AutoloopOrchestrator {
               exitCode: out === "completed" ? 0 : 1,
               evidencePath: fallbackEvidence,
               receiptJsonPath: run.receiptPath,
+              now,
+              hideConnectedAct,
+            });
+            reconciled++;
+            completed += counts.completed;
+            failed += counts.failed;
+            blocked += counts.blocked;
+          } else if (await isHcReachable()) {
+            const counts = await this.finalizeRunOutcome({
+              run,
+              item,
+              outcome: "failed",
+              summary: `hc terminal ${run.terminalId} vanished without writing a receipt`,
+              excerpt: `hc terminal ${run.terminalId} vanished without writing a receipt`,
+              exitCode: 1,
+              evidencePath: null,
+              receiptJsonPath: null,
               now,
               hideConnectedAct,
             });
@@ -1088,19 +1141,30 @@ export class AutoloopOrchestrator {
           continue;
         }
         // Fallback to hc if Hide declined spawn cleanly
+        const normSpawn = normalizeHideSpawnReason(spawn.reason);
         this.deps.store.upsertGap(
           {
-            gapKey: `hide-spawn-fallback-${spawn.reason ?? "declined"}`,
+            gapKey: `hide-spawn-fallback-${normSpawn.code}`,
             category: "hide",
             severity: "medium",
-            title: `Hide spawn declined (${spawn.reason ?? "unknown"}); fell back to hc`,
-            symptom: `hide agent spawn returned ok=false (${spawn.reason ?? "unknown"})`,
-            rootCause: "Hide external-tool spawn refusal or unregistered checkout",
-            option1Workaround: "Orchestrator fell back automatically to `hc` (`herdr-core`) worker terminal.",
+            title: `Hide spawn declined (${normSpawn.code}); fell back to hc`,
+            symptom: `hide agent spawn returned ok=false (${normSpawn.summary})`,
+            rootCause: "Hide external-tool spawn refusal or transient Codex/worktree trust failure",
+            option1Workaround: "Orchestrator fell back automatically to `hc` (`herdr-core`) worker terminal (or deferred retry for Hide-only issue_implement).",
             option2Requirement: "Unified worker spawn API across UI and headless queues.",
           },
           now,
         );
+        if (leased.kind === "issue_implement") {
+          const retryDelayMs = normSpawn.retryable ? 120_000 : 600_000;
+          this.deps.store.requeueDeferredWorkItem(
+            leased.id,
+            now + retryDelayMs,
+            `Deferred (${normSpawn.code}): issue implementation awaits connected Hide conductor`,
+            now,
+          );
+          continue;
+        }
       }
 
       if (leased.kind === "issue_implement") {
@@ -1250,7 +1314,13 @@ export class AutoloopOrchestrator {
     await new Promise((r) => setTimeout(r, 250));
     const recAfter = await this.reconcileActiveRuns(Date.now(), hideSnapshot.accessState === "connected_act");
 
-    // 7. Sync IMPROVEMENTS.md & operational status digest
+    // 7. Periodic stale worktree GC (at most once per hour) + IMPROVEMENTS.md & status sync
+    const lastGc = this.deps.store.getCursor<{ at: number }>("gc:last_worktree_prune");
+    if (!lastGc || startedAt - lastGc.at >= 3600_000) {
+      const gcRes = await pruneStaleWorktrees(this.deps.config, this.deps.store, { now: startedAt });
+      this.deps.store.setCursor("gc:last_worktree_prune", { at: startedAt, removed: gcRes.removed.length }, startedAt);
+    }
+
     writeImprovementsFile(this.deps.store, this.deps.config.workspaceRoot);
 
     const finishedAt = Date.now();

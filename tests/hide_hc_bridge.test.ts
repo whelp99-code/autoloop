@@ -296,4 +296,106 @@ describe("Hide adapter & Improvement gap tracker", () => {
       rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
+
+  test("reconcileActiveRuns closes stale runs for terminal items and vanished hc terminals without receipts", async () => {
+    const tmpRoot = mkdtempSync(join(tmpdir(), "autoloop-hc-zombie-"));
+    try {
+      const cfg = loadConfig();
+      cfg.workspaceRoot = tmpRoot;
+      cfg.stateDir = join(tmpRoot, "state");
+      cfg.knowledge = {
+        rawDir: join(tmpRoot, "raw"),
+        knowledgeDir: join(tmpRoot, "knowledge"),
+        reportsDir: join(tmpRoot, "reports"),
+        syncToHideMemory: false,
+      };
+      const hc = new HcAdapter(cfg, {
+        async exec() {
+          // hc get returns non-zero (terminal vanished)
+          return { exitCode: 1, stdout: "", stderr: "not found" };
+        },
+        async rpcHello() {
+          return { ok: true, version: "0.1.22" };
+        },
+      });
+      const hide = new HideAdapter(cfg);
+      const gh = new GhAdapter(cfg, { async exec() { return { exitCode: 0, stderr: "", stdout: "[]" }; } });
+      const slack = new SlackReadAdapter(cfg);
+      const health = new SystemdHealthAdapter(hc);
+      const store = new AutoloopStore(":memory:");
+      try {
+        // Case 1: work item already cancelled, but work_runs still running
+        const cancelled = store.enqueueWorkItem({
+          dedupeKey: "zombie-cancelled",
+          track: "github",
+          kind: "pr_inspect",
+          source: "test",
+          title: "Already cancelled item",
+          description: "test",
+        }).item;
+        store.finishWorkItem(cancelled.id, "cancelled", { summary: "cancelled by operator" }, 1000);
+        store.insertRun({
+          runId: "run_zombie_1",
+          workItemId: cancelled.id,
+          backend: "hc",
+          workerName: "al-z1",
+          terminalId: "t-gone-1",
+          hideMissionId: null,
+          hideAgentId: null,
+          cwd: tmpRoot,
+          worktreePath: null,
+          status: "running",
+          exitCode: null,
+          receiptPath: join(tmpRoot, "missing-1.json"),
+          startedAt: 1000,
+          endedAt: null,
+          outputExcerpt: null,
+          errorMessage: null,
+        });
+
+        // Case 2: work item still running, hc terminal vanished with no receipt while hc is reachable
+        const vanished = store.enqueueWorkItem({
+          dedupeKey: "zombie-vanished",
+          track: "backlog",
+          kind: "backlog_task",
+          source: "test",
+          title: "Vanished hc worker",
+          description: "test",
+          maxAttempts: 2,
+        }).item;
+        store.acquireNextQueuedItem("test-owner", 600, 1000);
+        store.markWorkItemRunning(vanished.id, "hc", 600, 1000);
+        store.insertRun({
+          runId: "run_zombie_2",
+          workItemId: vanished.id,
+          backend: "hc",
+          workerName: "al-z2",
+          terminalId: "t-gone-2",
+          hideMissionId: null,
+          hideAgentId: null,
+          cwd: tmpRoot,
+          worktreePath: null,
+          status: "running",
+          exitCode: null,
+          receiptPath: join(tmpRoot, "missing-2.json"),
+          startedAt: 1000,
+          endedAt: null,
+          outputExcerpt: null,
+          errorMessage: null,
+        });
+
+        expect(store.listActiveRuns().length).toBe(2);
+        const orchestrator = new AutoloopOrchestrator({ config: cfg, store, hc, hide, gh, slack, health });
+        const rec = await orchestrator.reconcileActiveRuns(5000, false);
+        expect(rec.reconciled).toBe(2);
+        expect(store.listActiveRuns().length).toBe(0);
+        expect(store.getWorkItem(cancelled.id)?.state).toBe("cancelled");
+        expect(store.getWorkItem(vanished.id)?.state).toBe("queued");
+      } finally {
+        store.close();
+      }
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
 });

@@ -37,6 +37,7 @@ export interface HealthTargetConfig {
   unit?: string;
   paneId?: string;
   expectedCmd?: string;
+  cwd?: string;
   owner: "autoloop-owned" | "shared-runtime" | "legacy-bot";
   autoRestart: boolean;
   httpUrl?: string;

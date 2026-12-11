@@ -131,17 +131,16 @@ export class HerdrBridgeAdapter {
     return { ok: true, text: res.stdout };
   }
 
-  async checkPaneProcess(
+  private evaluatePaneProcess(
     paneId: string,
+    info: HerdrPaneProcessInfo,
     expectedSubstring?: string,
-  ): Promise<{ healthy: boolean; detail: string }> {
-    const info = await this.getProcessInfo(paneId);
-    if (!info) {
-      return { healthy: false, detail: `ovis/herdr pane ${paneId} unreachable or missing` };
-    }
+    paneMeta?: HerdrPaneInfo,
+    resolvedFrom?: string,
+  ): { healthy: boolean; detail: string; resolvedPaneId: string } {
     const procs = info.foreground_processes ?? [];
     if (procs.length === 0) {
-      return { healthy: false, detail: `pane ${paneId} has no foreground process` };
+      return { healthy: false, detail: `pane ${paneId} has no foreground process`, resolvedPaneId: paneId };
     }
     const first = procs[0];
     const firstName = first.name ?? "";
@@ -149,26 +148,100 @@ export class HerdrBridgeAdapter {
       return {
         healthy: false,
         detail: `pane ${paneId} sitting at bare shell (${firstName})`,
+        resolvedPaneId: paneId,
       };
     }
     if (expectedSubstring) {
       const needle = expectedSubstring.toLowerCase();
-      const matched = procs.some(
+      const procMatched = procs.some(
         (p) =>
           (p.name ?? "").toLowerCase().includes(needle) ||
           (p.cmdline ?? "").toLowerCase().includes(needle) ||
+          (p.cwd ?? "").toLowerCase().includes(needle) ||
           (p.argv ?? []).some((a) => String(a ?? "").toLowerCase().includes(needle)),
       );
-      if (!matched) {
+      const metaMatched = Boolean(
+        paneMeta &&
+          ((paneMeta.display_agent ?? "").toLowerCase().includes(needle) ||
+            (paneMeta.title ?? "").toLowerCase().includes(needle) ||
+            (paneMeta.terminal_title_stripped ?? "").toLowerCase().includes(needle) ||
+            (paneMeta.cwd ?? "").toLowerCase().includes(needle)),
+      );
+      if (!procMatched && !metaMatched) {
         return {
           healthy: false,
           detail: `pane ${paneId} running '${firstName || "unknown"}' instead of '${expectedSubstring}'`,
+          resolvedPaneId: paneId,
         };
       }
     }
+    const via = resolvedFrom && resolvedFrom !== paneId ? ` [resolved from ${resolvedFrom}]` : "";
     return {
       healthy: true,
-      detail: `pane ${paneId} active (${firstName || "unknown"}, pid=${first.pid})`,
+      detail: `pane ${paneId} active (${firstName || "unknown"}, pid=${first.pid})${via}`,
+      resolvedPaneId: paneId,
+    };
+  }
+
+  async checkPaneProcess(
+    paneId: string,
+    expectedSubstring?: string,
+    fallback?: { cwd?: string; panes?: HerdrPaneInfo[] },
+  ): Promise<{ healthy: boolean; detail: string; resolvedPaneId: string }> {
+    const directInfo = await this.getProcessInfo(paneId);
+    const panes = fallback?.panes ?? (!directInfo && fallback?.cwd ? await this.listPanes() : undefined);
+    const directMeta = panes?.find((p) => p.pane_id === paneId);
+
+    if (directInfo) {
+      const directRes = this.evaluatePaneProcess(paneId, directInfo, expectedSubstring, directMeta);
+      if (directRes.healthy || !fallback?.cwd) {
+        return directRes;
+      }
+      // If direct pane didn't match expectedSubstring (e.g., Korean display_agent) and we didn't have pane metadata yet, fetch metadata once
+      if (!directMeta && expectedSubstring) {
+        const fetchedPanes = await this.listPanes();
+        const meta = fetchedPanes.find((p) => p.pane_id === paneId);
+        if (meta) {
+          return this.evaluatePaneProcess(paneId, directInfo, expectedSubstring, meta);
+        }
+      }
+      return directRes;
+    }
+
+    if (fallback?.cwd) {
+      const normCwd = fallback.cwd.replace(/\/+$/, "");
+      const candidateList = (panes ?? (await this.listPanes())).filter((p) => {
+        const pCwd = (p.cwd ?? "").replace(/\/+$/, "");
+        const fgCwd = (p.foreground_cwd ?? "").replace(/\/+$/, "");
+        return pCwd === normCwd || fgCwd === normCwd;
+      });
+      const needle = (expectedSubstring ?? "").toLowerCase();
+      candidateList.sort((a, b) => {
+        const score = (p: HerdrPaneInfo): number => {
+          let s = 0;
+          if (needle && ((p.display_agent ?? "").toLowerCase().includes(needle) || (p.title ?? "").toLowerCase().includes(needle))) s += 4;
+          if (p.agent) s += 2;
+          if (p.agent_status && p.agent_status !== "unknown") s += 1;
+          return s;
+        };
+        return score(b) - score(a);
+      });
+
+      let bestFallback: { healthy: boolean; detail: string; resolvedPaneId: string } | null = null;
+      for (const cand of candidateList) {
+        const candInfo = await this.getProcessInfo(cand.pane_id);
+        if (!candInfo) continue;
+        const evalRes = this.evaluatePaneProcess(cand.pane_id, candInfo, expectedSubstring, cand, paneId);
+        if (evalRes.healthy) return evalRes;
+        if (!bestFallback) bestFallback = evalRes;
+      }
+      if (bestFallback) return bestFallback;
+    }
+
+    return {
+      healthy: false,
+      detail: `ovis/herdr pane ${paneId} unreachable or missing`,
+      resolvedPaneId: paneId,
     };
   }
 
@@ -208,8 +281,8 @@ export class HerdrBridgeAdapter {
     const [workspaces, panes] = await Promise.all([this.listWorkspaces(), this.listPanes()]);
     const botChecks: Array<{ id: string; paneId: string; healthy: boolean; detail: string }> = [];
     for (const bot of this.config.ovis.botPanes) {
-      const chk = await this.checkPaneProcess(bot.paneId, bot.expectedCmd);
-      botChecks.push({ id: bot.id, paneId: bot.paneId, healthy: chk.healthy, detail: chk.detail });
+      const chk = await this.checkPaneProcess(bot.paneId, bot.expectedCmd, { cwd: bot.cwd, panes });
+      botChecks.push({ id: bot.id, paneId: chk.resolvedPaneId, healthy: chk.healthy, detail: chk.detail });
     }
     return { workspaces, panes, botChecks };
   }

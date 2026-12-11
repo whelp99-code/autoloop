@@ -27,6 +27,9 @@ bun run ovis status           # Ovis(herdr) 워크스페이스 & 봇 5종 상태
 bun run knowledge search "parser"  # 누적 지식 검색
 bun run status                # 전체 현황판(state/latest-status.md)
 bun run doctor                # 전체 정밀 진단
+bun run runtime               # hc + Hide + Ovis 통합 제어 평면 JSON 스냅샷
+bun run mission list          # 헤드리스 3단계 미션 목록 (clients=0 지원)
+bun run gc --dry-run          # 만료된 autoloop 워크트리 안전 정리(미리보기)
 bun run gap list              # 1안->2안 보완사항(IMPROVEMENTS.md)
 bun test                      # 전체 테스트 스위트 (tests/)
 ```
@@ -47,6 +50,8 @@ bun test                      # 전체 테스트 스위트 (tests/)
 
 ## 관련 문서
 
+- [PROJECT_MAP.md](./PROJECT_MAP.md) — **전체 기능·워크플로·실제 동작 검증 지도 & 로드맵 (Living Map)**
+- [WORKFLOW.md](./WORKFLOW.md) — AI 기반 운영 표준 워크플로 및 승인 경계
 - [DESIGN.md](./DESIGN.md) — 1안 브릿지 전체 구조 및 2안 통합 앱 청사진
 - [IMPROVEMENTS.md](./IMPROVEMENTS.md) — 1안 운영 갭 & 2안 요구사항 추적기
 - [backlog/README.md](./backlog/README.md) — 지정 폴더 백로그 투입 가이드

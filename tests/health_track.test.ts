@@ -87,4 +87,50 @@ describe("Track 3 Health Check & Bounded Auto-Recovery", () => {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("treats masked systemd units as suppressed without escalating incidents", async () => {
+    const cfg = loadConfig();
+    cfg.health.disableGlobalSentinel = "/nonexistent-sentinel";
+    cfg.health.consecutiveFailuresBeforeRecover = 1;
+    cfg.health.targets = [
+      {
+        id: "omonyang-slack-listen",
+        kind: "systemd_unit",
+        unit: "omonyang-slack-listen.service",
+        owner: "legacy-bot",
+        autoRestart: false,
+      },
+    ];
+
+    const hc = new HcAdapter(cfg);
+    const adapter = new SystemdHealthAdapter(hc, {
+      async exec(args) {
+        if (args[0] === "show") {
+          return {
+            exitCode: 0,
+            stderr: "",
+            stdout: "LoadState=masked\nActiveState=inactive\nSubState=dead\nMainPID=0\nNRestarts=0\n",
+          };
+        }
+        return { exitCode: 0, stderr: "", stdout: "" };
+      },
+      async checkHttp() {
+        return { ok: true, status: 200, detail: "http 200" };
+      },
+      async checkUnixSocket() {
+        return { ok: true, detail: "socket reachable" };
+      },
+    });
+
+    const store = new AutoloopStore(":memory:");
+    try {
+      const r = await runHealthSweep(cfg, store, adapter, 100_000);
+      expect(r.unhealthy).toBe(0);
+      expect(r.escalatedIncidents).toBe(0);
+      expect(store.getHealthTarget("omonyang-slack-listen")?.lastStatus).toBe("suppressed");
+      expect(store.getHealthTarget("omonyang-slack-listen")?.lastDetail).toContain("masked");
+    } finally {
+      store.close();
+    }
+  });
 });

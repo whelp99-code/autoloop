@@ -171,6 +171,54 @@ export const SEEDED_OPTION1_GAPS: UpsertGapInput[] = [
   },
 ];
 
+export interface NormalizedHideSpawnReason {
+  code: string;
+  retryable: boolean;
+  summary: string;
+}
+
+const RETRYABLE_HIDE_SPAWN_CODES = new Set([
+  "agent_trust_failed",
+  "agent_name_taken",
+  "native_identity_unavailable",
+  "hide_unavailable",
+  "timeout",
+]);
+
+/**
+ * Normalize verbose Hide spawn error strings (which may embed worktree paths or timestamps)
+ * into a stable canonical gap code so `improvement_gaps` aggregates occurrences cleanly.
+ */
+export function normalizeHideSpawnReason(rawReason: string | undefined): NormalizedHideSpawnReason {
+  const raw = (rawReason ?? "").trim();
+  if (!raw) {
+    return { code: "declined", retryable: false, summary: "unknown" };
+  }
+  const knownMatch = raw.match(
+    /\b(agent_trust_failed|agent_name_taken|spawn_repo_required|native_identity_unavailable|checkout_not_registered|access_not_connected|hide_unavailable|mission_projects_loading|renderer_unavailable)\b/i,
+  );
+  if (knownMatch) {
+    const code = knownMatch[1].toLowerCase();
+    return {
+      code,
+      retryable: RETRYABLE_HIDE_SPAWN_CODES.has(code),
+      summary: raw.replace(/\/[^\s)]+/g, "<path>").slice(0, 140),
+    };
+  }
+  const slug = raw
+    .toLowerCase()
+    .replace(/\/[^\s)]+/g, "")
+    .replace(/[^a-z0-9_.-]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .slice(0, 40);
+  const code = slug || "declined";
+  return {
+    code,
+    retryable: RETRYABLE_HIDE_SPAWN_CODES.has(code),
+    summary: raw.replace(/\/[^\s)]+/g, "<path>").slice(0, 140),
+  };
+}
+
 export function seedInitialGaps(store: AutoloopStore, now = Date.now()): void {
   for (const gap of SEEDED_OPTION1_GAPS) {
     const existing = store.getGapByKey(gap.gapKey);

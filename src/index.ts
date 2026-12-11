@@ -7,13 +7,16 @@ import { HideAdapter } from "./adapters/hide.ts";
 import { SlackReadAdapter } from "./adapters/slack.ts";
 import { SystemdHealthAdapter } from "./adapters/systemd.ts";
 import { loadConfig } from "./config.ts";
+import { collectUnifiedRuntimeSnapshot } from "./control-plane.ts";
 import { ensureHubSession, getHubStatus, syncTemplatesToHerdrCore } from "./hub.ts";
 import { seedInitialGaps, writeImprovementsFile } from "./improvements.ts";
 import { recordInlineHubTurn, writeKnowledgeFiles } from "./knowledge.ts";
+import { createHeadlessMission, listHeadlessMissions } from "./mission.ts";
 import { AutoloopOrchestrator } from "./orchestrator.ts";
 import { writeStatusReport } from "./report.ts";
 import { AutoloopStore } from "./store.ts";
 import { submitNaturalGoal } from "./tracks/goal.ts";
+import { pruneStaleWorktrees } from "./worktree-gc.ts";
 
 function buildContext() {
   const config = loadConfig();
@@ -506,6 +509,97 @@ function cmdGap(argv: string[]): number {
   }
 }
 
+async function cmdRuntime(): Promise<number> {
+  const ctx = buildContext();
+  try {
+    const snap = await collectUnifiedRuntimeSnapshot({
+      config: ctx.config,
+      store: ctx.store,
+      hc: ctx.hc,
+      hide: ctx.hide,
+      herdr: ctx.herdr,
+    });
+    console.log(JSON.stringify(snap, null, 2));
+    return 0;
+  } finally {
+    ctx.store.close();
+  }
+}
+
+async function cmdGc(argv: string[]): Promise<number> {
+  const ctx = buildContext();
+  try {
+    const dryRun = argv.includes("--dry-run");
+    const force = argv.includes("--force");
+    const minAgeHoursRaw = getFlagValue(argv, "--min-age-hours");
+    const minAgeMs =
+      minAgeHoursRaw !== undefined ? Math.max(0, Number(minAgeHoursRaw) * 3600_000) : force ? 0 : 3600_000;
+    const res = await pruneStaleWorktrees(ctx.config, ctx.store, { dryRun, force, minAgeMs });
+    console.log(JSON.stringify({ dryRun, force, ...res }, null, 2));
+    return res.errors.length === 0 ? 0 : 1;
+  } finally {
+    ctx.store.close();
+  }
+}
+
+async function cmdMission(argv: string[]): Promise<number> {
+  const ctx = buildContext();
+  try {
+    const sub = argv[0] ?? "list";
+    if (sub === "list") {
+      console.log(JSON.stringify(listHeadlessMissions(ctx.store, 30), null, 2));
+      return 0;
+    }
+    if (sub === "create") {
+      const rest = argv.slice(1);
+      const repo = getFlagValue(rest, "--repo") ?? null;
+      const cwd = getFlagValue(rest, "--cwd") ?? null;
+      const title = getFlagValue(rest, "--title");
+      const destination = getFlagValue(rest, "--destination") ?? null;
+      const criteriaRaw = getFlagValue(rest, "--criteria") ?? "";
+      const syncWait = rest.includes("--sync");
+      const pos = collectPositional(
+        rest,
+        ["--repo", "--cwd", "--title", "--destination", "--criteria"],
+        ["--sync"],
+      );
+      const goal = pos.join(" ").trim();
+      if (!goal) {
+        console.error(
+          'Usage: mission create "<goal>" [--repo <owner/repo>] [--title <t>] [--destination <branch>] [--criteria "a;b"] [--sync]',
+        );
+        return 1;
+      }
+      const created = createHeadlessMission(ctx.config, ctx.store, {
+        title: title?.trim() || goal.slice(0, 80),
+        goal,
+        repo,
+        cwd,
+        destination,
+        acceptanceCriteria: criteriaRaw ? criteriaRaw.split(";").map((s) => s.trim()).filter(Boolean) : [],
+      });
+      if (syncWait) {
+        const deadline = Date.now() + 420_000;
+        while (Date.now() < deadline) {
+          await ctx.orchestrator.driveGoalTick();
+          const cur = ctx.store.getWorkItem(created.parent.id);
+          if (cur && ["completed", "failed", "blocked", "cancelled"].includes(cur.state)) {
+            console.log(JSON.stringify({ missionId: created.missionId, parent: cur, steps: ctx.store.listChildren(created.parent.id) }, null, 2));
+            return cur.state === "completed" ? 0 : 1;
+          }
+          await new Promise((r) => setTimeout(r, 1500));
+        }
+      }
+      console.log(JSON.stringify(created, null, 2));
+      return 0;
+    }
+    console.error("Usage: mission list | create \"<goal>\" [--repo ...] [--sync]");
+    return 1;
+  } finally {
+    ctx.store.close();
+  }
+}
+
 async function main(): Promise<number> {
   const [, , cmd, ...rest] = process.argv;
   switch (cmd) {
@@ -515,6 +609,12 @@ async function main(): Promise<number> {
       return cmdTick(rest);
     case "doctor":
       return cmdDoctor();
+    case "runtime":
+      return cmdRuntime();
+    case "gc":
+      return cmdGc(rest);
+    case "mission":
+      return cmdMission(rest);
     case "setup-hide":
       return cmdSetupHide(rest);
     case "setup-doriterm":
@@ -547,6 +647,9 @@ async function main(): Promise<number> {
           "  serve                        Run 24h orchestrator daemon loop",
           "  tick [--force-github]        Execute one complete reconciliation + scan + dispatch tick",
           "  doctor                       Check hc, hub, Hide, Ovis panes, and health probes",
+          "  runtime                      Unified control-plane snapshot across hc, Hide, and Ovis",
+          "  mission list|create \"<g>\"    Run native headless 3-stage mission (implement/review/verify) at clients=0",
+          "  gc [--dry-run] [--force]     Prune stale autoloop-managed worktrees safely",
           "  ask \"<goal>\" [--sync]        Decompose natural-language goal, execute, synthesize report & knowledge",
           "  cancel <id> [--reason <r>]   Cancel a queued/running goal or work item cleanly",
           "  hub status|ensure|read|send  Manage persistent autoloop-hub entry point in Doriterm (hc)",

@@ -2,7 +2,7 @@
 
 이 문서는 **1번 방식(Hide + Doriterm/`hc` 병렬 브릿지)**을 24시간 실제로 운영하면서 발견·누적되는 불편점, 구조적 한계, 우회 방식, 그리고 **2번 방식(두 앱 통합 신규 앱)** 개발 시 반드시 해결해야 할 요구사항을 자동 동기화합니다.
 
-- 마지막 동기화(KST): `2026-12-10 00:25:24 KST`
+- 마지막 동기화(KST): `2026-12-12 00:19:16 KST`
 - 총 등록 항목: **17건** (SQLite `improvement_gaps` 테이블과 자동 동기화)
 
 | ID | 상태 | 심각도 | 분류 | 제목 | 발생 횟수 |
@@ -16,14 +16,14 @@
 | `GAP-007` | `mitigated` | `low` | `hide` | Inconsistent `--json` flag support across Hide subcommands | 1 |
 | `GAP-008` | `verified` | `high` | `hide` | `hide access request` fails (`hide_unavailable`) when tool `HOME` matches `hided`'s `HOME` | 3 |
 | `GAP-009` | `mitigated` | `medium` | `bridge` | Ovis (`herdr-web-ui` / `herdr` 0.9.5) bot guards are hardcoded to legacy `herdr` pane IDs | 1 |
-| `GAP-010` | `open` | `high` | `hc` | herdr-core (`hc`) socket unreachable during tick | 27 |
+| `GAP-010` | `open` | `high` | `hc` | herdr-core (`hc`) socket unreachable during tick | 31 |
 | `GAP-011` | `mitigated` | `medium` | `hide` | `hide memory search/add` rejects authenticated `Act` external tools with `access_needs_agent` | 1 |
 | `GAP-012` | `open` | `medium` | `hide` | Hide spawn declined (agent.start failed: agent_name_taken: another pane runs an agent under its name); fell back to hc | 1 |
 | `GAP-013` | `open` | `medium` | `hide` | Hide spawn declined (spawn_repo_required); fell back to hc | 2 |
-| `GAP-014` | `mitigated` | `high` | `hide` | Hide `hide mission create` requires active UI renderer (`clients > 0`) | 10 |
+| `GAP-014` | `mitigated` | `high` | `hide` | Hide `hide mission create` requires active UI renderer (`clients > 0`) | 18 |
 | `GAP-015` | `open` | `medium` | `hide` | Hide spawn declined (native_identity_unavailable); fell back to hc | 2 |
 | `GAP-016` | `open` | `medium` | `hide` | Hide spawn declined (agent_trust_failed: Codex's trust of /home/jm/autoloop/state/worktrees/wl_c7ef08f5-cf1--410 could not be recorded (/home/jm/hide-trial/home/.codex/config.toml could not be written: Codex it did not answer in time: codex app-server did not answer initialize in time and was stopped)); fell back to hc | 1 |
-| `GAP-017` | `open` | `high` | `hide` | hided daemon unreachable during autoloop tick | 2 |
+| `GAP-017` | `open` | `high` | `hide` | hided daemon unreachable during autoloop tick | 3 |
 
 ---
 
@@ -91,7 +91,7 @@
 - **Option 2 Requirement (신규 통합 앱 필수 반영)**: Migrate legacy bot supervisors onto unified `herdr-core` session identities instead of UI pane coordinates.
 
 ## GAP-010: herdr-core (`hc`) socket unreachable during tick
-- **Key**: `runtime-hc-core-unreachable` · **Category**: `hc` · **Severity**: `high` · **Status**: `open` · **Occurrences**: 27
+- **Key**: `runtime-hc-core-unreachable` · **Category**: `hc` · **Severity**: `high` · **Status**: `open` · **Occurrences**: 31
 - **Observed Symptom**: UNIX socket hello check against `herdr-core` failed
 - **Root Cause**: `doriface-host` / `herdr-core` exited or socket path missing
 - **Option 1 Workaround (현재 적용)**: Track 3 restarts `doriface-host.service` within bounded budget and requeues pending leases.
@@ -119,7 +119,7 @@
 - **Option 2 Requirement (신규 통합 앱 필수 반영)**: Unified worker spawn API across UI and headless queues.
 
 ## GAP-014: Hide `hide mission create` requires active UI renderer (`clients > 0`)
-- **Key**: `hide-mission-requires-ui-renderer` · **Category**: `hide` · **Severity**: `high` · **Status**: `mitigated` · **Occurrences**: 10
+- **Key**: `hide-mission-requires-ui-renderer` · **Category**: `hide` · **Severity**: `high` · **Status**: `mitigated` · **Occurrences**: 18
 - **Observed Symptom**: Agent inside Hide pane received `mission_projects_loading` / `renderer_unavailable` while `clients 0`.
 - **Root Cause**: Hide desktop/renderer project loader couples `hide mission` commands to an active UI window client.
 - **Option 1 Workaround (현재 적용)**: Conductor brief seamlessly switches to Direct Hide-Pane PR Fix Mode when `mission_projects_loading` or `renderer_unavailable` occurs.
@@ -140,7 +140,7 @@
 - **Option 2 Requirement (신규 통합 앱 필수 반영)**: Unified worker spawn API across UI and headless queues.
 
 ## GAP-017: hided daemon unreachable during autoloop tick
-- **Key**: `runtime-hided-down` · **Category**: `hide` · **Severity**: `high` · **Status**: `open` · **Occurrences**: 2
+- **Key**: `runtime-hided-down` · **Category**: `hide` · **Severity**: `high` · **Status**: `open` · **Occurrences**: 3
 - **Observed Symptom**: hided stopped or unreachable (hided not running)
 - **Root Cause**: Hide daemon exited or failed health check
 - **Option 1 Workaround (현재 적용)**: Track 3 attempts bounded systemd recovery; autoloop continues running workers via `hc`.
