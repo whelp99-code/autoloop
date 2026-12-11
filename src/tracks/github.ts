@@ -64,11 +64,13 @@ const OWNER_BOUNDARY_RULES: ReadonlyArray<{ category: string; pattern: RegExp }>
   { category: "production_ops", pattern: /운영\s*시작|operating\s*start|production|운영\s*db|backup|백업|deploy|배포|데이터\s*삭제|drop\s+table/i },
 ];
 const OWNER_LABELS = new Set(["needs-owner", "owner-decision", "대표결정", "대표-결정"]);
+export const OWNER_APPROVED_LABEL = "owner-approved";
 const DEFERRED_LABELS = new Set(["deferred", "wontfix", "on-hold", "hold", "보류"]);
 
 /** Category of an owner-only approval boundary named by a title or labels (money, sending, Notion, access, production), else null. */
 export function ownerBoundaryCategory(title: string, labels: readonly string[] = []): string | null {
   const lowered = labels.map((l) => l.toLowerCase());
+  if (lowered.includes(OWNER_APPROVED_LABEL)) return null;
   if (lowered.some((l) => OWNER_LABELS.has(l))) return "owner_label";
   const text = [title, ...labels].join(" ");
   return OWNER_BOUNDARY_RULES.find((rule) => rule.pattern.test(text))?.category ?? null;
@@ -125,6 +127,18 @@ export function retryableDedupeKey(
     key = `${baseKey}:retry${round}`;
   }
   return key;
+}
+
+/** Close a pending `[대표 결정]` record once the owner approved (label) or put the item on hold. */
+function settleOwnerDecision(store: AutoloopStore, dedupeKey: string, outcome: "approved" | "hold", now: number): void {
+  const pending = store.findByDedupeKey(dedupeKey);
+  if (!pending || pending.state !== "blocked") return;
+  store.finishWorkItem(
+    pending.id,
+    outcome === "approved" ? "completed" : "cancelled",
+    { summary: outcome === "approved" ? "Owner approved a scope (owner-approved label)" : "Owner put this on hold" },
+    now,
+  );
 }
 
 function recordOwnerDecision(
@@ -274,12 +288,20 @@ export async function runGitHubScan(
     } else {
       for (const pr of prRes.items) {
         if (enqueued >= cap) break;
-        const prBoundary = ownerBoundaryCategory(pr.title);
+        const prLabels = (pr.labels ?? []).map((l) => l.name.toLowerCase());
+        const prOwnerKey = `gh:pr_owner:${repoCfg.repo}#${pr.number}:${pr.headRefOid.slice(0, 12)}`;
+        if (isDeferredIssue(pr.title, prLabels)) {
+          settleOwnerDecision(store, prOwnerKey, "hold", now);
+          continue;
+        }
+        const approvedSuffix = prLabels.includes(OWNER_APPROVED_LABEL) ? ":approved" : "";
+        if (approvedSuffix) settleOwnerDecision(store, prOwnerKey, "approved", now);
+        const prBoundary = ownerBoundaryCategory(pr.title, prLabels);
         if (prBoundary) {
           recordOwnerDecision(
             store,
             {
-              dedupeKey: `gh:pr_owner:${repoCfg.repo}#${pr.number}:${pr.headRefOid.slice(0, 12)}`,
+              dedupeKey: prOwnerKey,
               repo: repoCfg.repo,
               targetRef: `pr#${pr.number}`,
               headSha: pr.headRefOid,
@@ -369,7 +391,7 @@ export async function runGitHubScan(
                 store,
                 `gh:pr_fix:${repoCfg.repo}#${pr.number}:${pr.headRefOid.slice(0, 12)}${
                   aiBlockedReason ? `:ai-${createHash("sha1").update(aiBlockedReason).digest("hex").slice(0, 8)}` : ""
-                }`,
+                }${approvedSuffix}`,
                 now,
                 retryCooldownMs,
               ),
@@ -426,7 +448,7 @@ export async function runGitHubScan(
             {
               dedupeKey: retryableDedupeKey(
                 store,
-                `gh:pr_inspect:${repoCfg.repo}#${pr.number}:${pr.headRefOid.slice(0, 12)}:${(readiness?.mergeStateStatus ?? "unknown").toLowerCase()}`,
+                `gh:pr_inspect:${repoCfg.repo}#${pr.number}:${pr.headRefOid.slice(0, 12)}:${(readiness?.mergeStateStatus ?? "unknown").toLowerCase()}${approvedSuffix}`,
                 now,
                 retryCooldownMs,
               ),
@@ -471,7 +493,7 @@ export async function runGitHubScan(
             {
               dedupeKey: retryableDedupeKey(
                 store,
-                `gh:pr_promote:${repoCfg.repo}#${pr.number}:${pr.headRefOid.slice(0, 12)}`,
+                `gh:pr_promote:${repoCfg.repo}#${pr.number}:${pr.headRefOid.slice(0, 12)}${approvedSuffix}`,
                 now,
                 retryCooldownMs,
               ),
@@ -555,13 +577,19 @@ export async function runGitHubScan(
       for (const issue of issuesRes.items) {
         if (enqueued >= cap) break;
         const labels = issue.labels.map((l) => l.name.toLowerCase());
-        if (isDeferredIssue(issue.title, labels)) continue;
+        const issueOwnerKey = `gh:issue_owner:${repoCfg.repo}#${issue.number}`;
+        if (isDeferredIssue(issue.title, labels)) {
+          settleOwnerDecision(store, issueOwnerKey, "hold", now);
+          continue;
+        }
+        const issueApproved = labels.includes(OWNER_APPROVED_LABEL);
+        if (issueApproved) settleOwnerDecision(store, issueOwnerKey, "approved", now);
         const boundary = ownerBoundaryCategory(issue.title, labels);
         if (boundary) {
           recordOwnerDecision(
             store,
             {
-              dedupeKey: `gh:issue_owner:${repoCfg.repo}#${issue.number}`,
+              dedupeKey: issueOwnerKey,
               repo: repoCfg.repo,
               targetRef: `issue#${issue.number}`,
               title: issue.title,
@@ -579,7 +607,12 @@ export async function runGitHubScan(
         const isPriorityBug = labels.some((l) => l.includes("bug") || l.includes("auto") || l.includes("ci"));
         const res = store.enqueueWorkItem(
           {
-            dedupeKey: retryableDedupeKey(store, `gh:issue_impl:${repoCfg.repo}#${issue.number}`, now, retryCooldownMs),
+            dedupeKey: retryableDedupeKey(
+              store,
+              `gh:issue_impl:${repoCfg.repo}#${issue.number}${issueApproved ? ":approved" : ""}`,
+              now,
+              retryCooldownMs,
+            ),
             track: "github",
             kind: "issue_implement",
             source: "github",

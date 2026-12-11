@@ -469,7 +469,7 @@ export class AutoloopStore {
 
   finishWorkItem(
     id: string,
-    outcome: "completed" | "blocked" | "failed" | "queued",
+    outcome: "completed" | "blocked" | "failed" | "queued" | "cancelled",
     details: {
       summary: string;
       evidencePath?: string | null;

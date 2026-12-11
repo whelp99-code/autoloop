@@ -1164,6 +1164,45 @@ describe("Autonomous issue/PR routing with owner boundaries", () => {
     expect(isDeferredIssue("Refresh docs", [])).toBe(false);
   });
 
+  test("owner-approved and hold labels settle owner decisions and reopen work inside the approved scope", async () => {
+    const tmpRepo = mkdtempSync("/dev/shm/autoloop-approve-");
+    mkdirSync(join(tmpRepo, ".git"));
+    const store = new AutoloopStore(":memory:");
+    try {
+      const cfg = loadConfig();
+      cfg.github.autoImplementIssues = true;
+      cfg.github.maxNewTasksPerScan = 10;
+      cfg.github.repos = [{ repo: "whelp99-code/demo", localPath: tmpRepo, testCommand: "", defaultBranch: "main" }];
+      let labels: Record<number, string[]> = {};
+      const issue = (number: number, title: string) => ({ number, title, url: `u${number}`, updatedAt: "x", labels: (labels[number] ?? []).map((name) => ({ name })) });
+      const gh = new GhAdapter(cfg, {
+        async exec(args) {
+          if (args[0] === "pr" && args[1] === "list") return { exitCode: 0, stderr: "", stdout: "[]" };
+          if (args[0] === "issue" && args[1] === "list") {
+            return { exitCode: 0, stderr: "", stdout: JSON.stringify([issue(15, "core5: 노션→core5 증분 동기화"), issue(5, "Enable external AI classification")]) };
+          }
+          if (args[0] === "api" || args[0] === "run") return { exitCode: 0, stderr: "", stdout: "[]" };
+          return { exitCode: 1, stderr: "unexpected", stdout: "" };
+        },
+      });
+      const byKey = (key: string) => store.findByDedupeKey(key);
+
+      await runGitHubScan(cfg, store, gh, 1_000_000, true);
+      expect(byKey("gh:issue_owner:whelp99-code/demo#15")?.state).toBe("blocked");
+      expect(byKey("gh:issue_owner:whelp99-code/demo#5")?.state).toBe("blocked");
+
+      labels = { 15: ["owner-approved"], 5: ["hold"] };
+      await runGitHubScan(cfg, store, gh, 2_000_000, true);
+      expect(byKey("gh:issue_owner:whelp99-code/demo#15")?.state).toBe("completed");
+      expect(byKey("gh:issue_owner:whelp99-code/demo#5")?.state).toBe("cancelled");
+      expect(byKey("gh:issue_impl:whelp99-code/demo#15:approved")?.state).toBe("queued");
+      expect(byKey("gh:issue_impl:whelp99-code/demo#5")).toBeNull();
+    } finally {
+      store.close();
+      rmSync(tmpRepo, { recursive: true, force: true });
+    }
+  });
+
   test("a new AI review block reason on the same head opens a new capped pr_fix round", async () => {
     const tmpRepo = mkdtempSync("/dev/shm/autoloop-ai-fix-");
     mkdirSync(join(tmpRepo, ".git"));

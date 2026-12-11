@@ -11,6 +11,7 @@ export interface GhPrSummary {
   mergeable: string;
   reviewDecision: string;
   updatedAt: string;
+  labels?: Array<{ name: string }>;
   statusCheckRollup?: Array<{
     name?: string;
     context?: string;
@@ -215,7 +216,7 @@ export class GhAdapter {
       "--limit",
       "20",
       "--json",
-      "number,title,url,isDraft,headRefName,headRefOid,baseRefName,mergeable,reviewDecision,updatedAt,statusCheckRollup",
+      "number,title,url,isDraft,headRefName,headRefOid,baseRefName,mergeable,reviewDecision,updatedAt,labels,statusCheckRollup",
     ]);
     if (res.exitCode !== 0) {
       return { ok: false, items: [], error: res.stderr.trim() || `gh exit ${res.exitCode}` };

@@ -106,6 +106,7 @@ function buildHideConductorBrief(
     "3. Cap automated fix rounds cleanly: if unfixable locally, do NOT push partial/broken commits — emit `AUTOLOOP_VERIFY: BLOCK - <exact reason>`.",
     "",
     "## Strict Fail-Closed Safety Rules",
+    `- If the PR has the \`owner-approved\` label, the latest PR comment starting with \`[대표 승인 범위]\` is the owner's binding scope (read it with \`gh pr view ${prNum} -R ${repo} --comments\`). Stay inside it; anything it excludes stays disabled/fail-closed in code.`,
     "- NEVER force-push, rebase shared PR history, push to base branch, or use `gh pr merge --admin`.",
     "- NEVER remove or override explicit hold directives (`Draft:`, `WIP:`, `[시험]`, `병합 금지`, `## HOLD`, `Do not ready, merge, deploy`). If a hold exists, leave the PR unmerged and close with `AUTOLOOP_VERIFY: BLOCK - explicit hold`.",
     "- Merge authority: for autoloop-registered repos the owner approved autoloop's fail-closed gate as the merge path (2026-12-06, reaffirmed 2026-12-11). A Cursor ACCEPT is NOT required; do not block for its absence.",
@@ -157,6 +158,7 @@ function buildHideIssueBrief(item: WorkItem, repoCfg: RepoConfig | null, config:
     "- Otherwise the NOTE/RESOLVED line above, then the matching AUTOLOOP_VERIFY line.",
     "",
     "## Safety",
+    "- If the issue has the `owner-approved` label, the latest comment starting with `[대표 승인 범위]` is the owner's binding scope: implement inside it, keep everything it excludes disabled or fail-closed in code, and still never perform live issuance, sending, payments, Notion writes or production deploys yourself.",
     "- Never print or commit secrets, never touch other repos' checkouts, never restart services, never run `gh pr merge`.",
   ].join("\n");
 }
