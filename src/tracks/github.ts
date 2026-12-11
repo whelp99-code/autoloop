@@ -141,6 +141,15 @@ function settleOwnerDecision(store: AutoloopStore, dedupeKey: string, outcome: "
   );
 }
 
+/** Close `[대표 결정]` records of a repo whose PR or issue is no longer open. */
+function settleClosedOwnerDecisions(store: AutoloopStore, repo: string, prefix: "pr#" | "issue#", openNumbers: Set<number>, now: number): void {
+  for (const item of store.listWorkItems({ track: "github", state: "blocked", limit: 1000 })) {
+    if (item.kind !== "owner_decision" || item.repo !== repo || !item.targetRef?.startsWith(prefix)) continue;
+    if (openNumbers.has(Number(item.targetRef.slice(prefix.length)))) continue;
+    store.finishWorkItem(item.id, "cancelled", { summary: `${prefix === "pr#" ? "PR" : "Issue"} is no longer open` }, now);
+  }
+}
+
 function recordOwnerDecision(
   store: AutoloopStore,
   input: { dedupeKey: string; repo: string; targetRef: string; headSha?: string; title: string; url: string; category: string },
@@ -286,6 +295,9 @@ export async function runGitHubScan(
     if (!prRes.ok) {
       errors.push(`${repoCfg.repo} PRs: ${prRes.error}`);
     } else {
+      if (prRes.items.length < 20) {
+        settleClosedOwnerDecisions(store, repoCfg.repo, "pr#", new Set(prRes.items.map((pr) => pr.number)), now);
+      }
       for (const pr of prRes.items) {
         if (enqueued >= cap) break;
         const prLabels = (pr.labels ?? []).map((l) => l.name.toLowerCase());
@@ -573,6 +585,9 @@ export async function runGitHubScan(
     if (!issuesRes.ok) {
       errors.push(`${repoCfg.repo} issues: ${issuesRes.error}`);
     } else {
+      if (issuesRes.items.length < 100) {
+        settleClosedOwnerDecisions(store, repoCfg.repo, "issue#", new Set(issuesRes.items.map((issue) => issue.number)), now);
+      }
       const openPrBranches = prRes.ok ? new Set(prRes.items.map((pr) => pr.headRefName)) : null;
       for (const issue of issuesRes.items) {
         if (enqueued >= cap) break;

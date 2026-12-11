@@ -1186,8 +1186,14 @@ describe("Autonomous issue/PR routing with owner boundaries", () => {
         },
       });
       const byKey = (key: string) => store.findByDedupeKey(key);
+      const closedPr = store.enqueueWorkItem(
+        { dedupeKey: "gh:pr_owner:whelp99-code/demo#9:abc", track: "github", kind: "owner_decision", source: "github", repo: "whelp99-code/demo", targetRef: "pr#9", title: "t", description: "d", initialState: "blocked" },
+        900_000,
+      );
+      expect(closedPr.item.state).toBe("blocked");
 
       await runGitHubScan(cfg, store, gh, 1_000_000, true);
+      expect(byKey("gh:pr_owner:whelp99-code/demo#9:abc")?.state).toBe("cancelled");
       expect(byKey("gh:issue_owner:whelp99-code/demo#15")?.state).toBe("blocked");
       expect(byKey("gh:issue_owner:whelp99-code/demo#5")?.state).toBe("blocked");
 
