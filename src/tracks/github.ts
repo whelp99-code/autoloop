@@ -583,7 +583,10 @@ export async function runGitHubScan(
           continue;
         }
         const issueApproved = labels.includes(OWNER_APPROVED_LABEL);
-        if (issueApproved) settleOwnerDecision(store, issueOwnerKey, "approved", now);
+        if (issueApproved) {
+          settleOwnerDecision(store, issueOwnerKey, "approved", now);
+          settleOwnerDecision(store, `gh:issue_impl:${repoCfg.repo}#${issue.number}`, "approved", now);
+        }
         const boundary = ownerBoundaryCategory(issue.title, labels);
         if (boundary) {
           recordOwnerDecision(

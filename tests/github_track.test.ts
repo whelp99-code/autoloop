@@ -1191,8 +1191,15 @@ describe("Autonomous issue/PR routing with owner boundaries", () => {
       expect(byKey("gh:issue_owner:whelp99-code/demo#15")?.state).toBe("blocked");
       expect(byKey("gh:issue_owner:whelp99-code/demo#5")?.state).toBe("blocked");
 
+      const stalled = store.enqueueWorkItem(
+        { dedupeKey: "gh:issue_impl:whelp99-code/demo#15", track: "github", kind: "issue_implement", source: "github", repo: "whelp99-code/demo", targetRef: "issue#15", title: "t", description: "d" },
+        1_500_000,
+      );
+      store.finishWorkItem(stalled.item.id, "blocked", { summary: "Hide Conductor blocked (owner decision: notion)" }, 1_500_000);
+
       labels = { 15: ["owner-approved"], 5: ["hold"] };
       await runGitHubScan(cfg, store, gh, 2_000_000, true);
+      expect(byKey("gh:issue_impl:whelp99-code/demo#15")?.state).toBe("completed");
       expect(byKey("gh:issue_owner:whelp99-code/demo#15")?.state).toBe("completed");
       expect(byKey("gh:issue_owner:whelp99-code/demo#5")?.state).toBe("cancelled");
       expect(byKey("gh:issue_impl:whelp99-code/demo#15:approved")?.state).toBe("queued");
