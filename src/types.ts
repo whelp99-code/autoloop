@@ -63,6 +63,11 @@ export interface AutoloopConfig {
   tickIntervalSeconds: number;
   leaseSeconds: number;
   maxConcurrentExecutions: number;
+  server?: {
+    enabled?: boolean;
+    host?: string;
+    port?: number;
+  };
   agentBackend: {
     primary: ExecutionBackend;
     hidePreferredWhenConnected: boolean;

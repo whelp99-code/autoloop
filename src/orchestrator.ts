@@ -6,6 +6,7 @@ import type { HerdrBridgeAdapter } from "./adapters/herdr.ts";
 import type { HideAdapter } from "./adapters/hide.ts";
 import type { SlackReadAdapter } from "./adapters/slack.ts";
 import type { SystemdHealthAdapter } from "./adapters/systemd.ts";
+import { getConfigFilesMtimeMs, reloadConfigIfChanged } from "./config.ts";
 import { maybeWriteDailyDigest } from "./digest.ts";
 import { ensureHubSession } from "./hub.ts";
 import { repoNodeBinDir } from "./node-runtime.ts";
@@ -16,8 +17,9 @@ import {
   writeImprovementsFile,
 } from "./improvements.ts";
 import { appendRawRecord, distillKnowledgeFromItem, maybeSyncKnowledgeToHideMemory } from "./knowledge.ts";
+import { dispatchNotification } from "./notify.ts";
 import { writeStatusReport } from "./report.ts";
-import { runStateRetention } from "./retention.ts";
+import { runDbMaintenance, runStateRetention } from "./retention.ts";
 import { pruneStaleWorktrees } from "./worktree-gc.ts";
 import type { AutoloopStore } from "./store.ts";
 import { runBacklogScan } from "./tracks/backlog.ts";
@@ -182,7 +184,24 @@ export interface OrchestratorDeps {
   herdr?: HerdrBridgeAdapter;
 }
 
+const KIND_HARD_TIMEOUT_MS: Readonly<Record<string, number>> = {
+  health_incident: 120_000,
+  backlog_task: 300_000,
+  slack_triage: 300_000,
+  slack_backlog: 300_000,
+  goal_step: 600_000,
+  pr_promote: 600_000,
+  pr_inspect: 900_000,
+  pr_fix: 1_800_000,
+};
+
+export function getKindHardTimeoutMs(kind: string): number {
+  return KIND_HARD_TIMEOUT_MS[kind] ?? 900_000;
+}
+
 export class AutoloopOrchestrator {
+  private lastConfigMtimeMs = getConfigFilesMtimeMs();
+
   constructor(private readonly deps: OrchestratorDeps) {}
 
   private async prepareExecutionCwd(item: WorkItem): Promise<{
@@ -920,7 +939,28 @@ export class AutoloopOrchestrator {
           ((term.status === "idle" || term.status === "blocked" || term.status === "error") &&
             now - run.startedAt >= 3000);
 
+        const hardTimeoutMs = getKindHardTimeoutMs(item.kind);
         if (!isDoneState) {
+          if (now - run.startedAt >= hardTimeoutMs) {
+            await this.deps.hc.kill(run.terminalId);
+            await this.deps.hc.remove(run.terminalId);
+            const counts = await this.finalizeRunOutcome({
+              run,
+              item,
+              outcome: "failed",
+              summary: `hc worker exceeded SLA timeout (${Math.round(hardTimeoutMs / 1000)}s for ${item.kind})`,
+              excerpt: `Killed hung hc terminal ${run.terminalId} after ${Math.round((now - run.startedAt) / 1000)}s`,
+              exitCode: 124,
+              evidencePath: null,
+              receiptJsonPath: null,
+              now,
+              hideConnectedAct,
+            });
+            reconciled++;
+            completed += counts.completed;
+            failed += counts.failed;
+            blocked += counts.blocked;
+          }
           continue;
         }
 
@@ -991,6 +1031,23 @@ export class AutoloopOrchestrator {
         now,
       );
       if (!leased) break;
+
+      // Fair-Share: reserve the final concurrency slot for interactive `goal` work when maxConcurrent >= 3
+      const isLastSlot =
+        this.deps.config.maxConcurrentExecutions >= 3 &&
+        activeRuns.length + dispatched >= this.deps.config.maxConcurrentExecutions - 1;
+      if (isLastSlot && leased.track !== "goal") {
+        const queuedGoals = this.deps.store.listWorkItems({ track: "goal", state: "queued", limit: 1 });
+        if (queuedGoals.length > 0) {
+          this.deps.store.requeueDeferredWorkItem(
+            leased.id,
+            now + 15_000,
+            "Deferred: final concurrency slot reserved for waiting goal task",
+            now,
+          );
+          continue;
+        }
+      }
 
       const receiptsDir = join(this.deps.config.stateDir, "receipts");
       mkdirSync(receiptsDir, { recursive: true, mode: 0o700 });
@@ -1268,6 +1325,13 @@ export class AutoloopOrchestrator {
 
   async tick(options?: { forceGithub?: boolean; now?: number }): Promise<TickSummary> {
     const startedAt = options?.now ?? Date.now();
+    const reload = reloadConfigIfChanged(this.deps.config, this.lastConfigMtimeMs);
+    this.lastConfigMtimeMs = reload.mtimeMs;
+    if (reload.reloaded) {
+      this.deps.store.audit("config.hot_reloaded", "autoloop", { mtimeMs: reload.mtimeMs }, startedAt);
+    } else if (reload.error) {
+      this.deps.store.audit("config.hot_reload_failed", "autoloop", { error: reload.error }, startedAt);
+    }
     seedInitialGaps(this.deps.store, startedAt);
 
     // 1. Requeue stale expired leases + reconcile running hc workers
@@ -1327,9 +1391,31 @@ export class AutoloopOrchestrator {
     const lastRetention = this.deps.store.getCursor<{ at: number }>("retention:last_run");
     if (!lastRetention || startedAt - lastRetention.at >= 6 * 3600_000) {
       const retRes = runStateRetention(this.deps.config, { now: startedAt });
+      const dbRes = runDbMaintenance(this.deps.store, this.deps.config, { now: startedAt });
       this.deps.store.setCursor(
         "retention:last_run",
-        { at: startedAt, logRotated: retRes.logRotated, rawCompressed: retRes.rawCompressed },
+        {
+          at: startedAt,
+          logRotated: retRes.logRotated,
+          rawCompressed: retRes.rawCompressed,
+          healthEventsPruned: dbRes.healthEventsPruned,
+          auditLogPruned: dbRes.auditLogPruned,
+          backupPath: dbRes.backupPath,
+        },
+        startedAt,
+      );
+    }
+
+    if (healthRes.unhealthy > 0) {
+      dispatchNotification(
+        this.deps.config,
+        this.deps.store,
+        {
+          key: "health:unhealthy_targets",
+          severity: "warn",
+          title: `Autoloop health alert: ${healthRes.unhealthy} unhealthy target(s)`,
+          body: `Probed ${healthRes.probed} targets; ${healthRes.unhealthy} unhealthy, ${healthRes.recoveriesAttempted} recoveries attempted.`,
+        },
         startedAt,
       );
     }

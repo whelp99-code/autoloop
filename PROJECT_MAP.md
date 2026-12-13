@@ -2,9 +2,11 @@
 
 > **이 문서의 목적**: `/home/jm/autoloop` (`autoloop-bridge`)의 **모든 기능, 워크플로, 실제 동작 검증 상태, 현재 발견된 문제, 개발 우선순위**를 한눈에 파악하고 계속 업데이트하는 **살아있는 마스터 문서(Living Map)**입니다.
 >
-> - **최종 검증 시점**: `2026-12-13 19:45 KST`
-> - **기준 커밋**: `4919a7c+` (5대 제품 헬스 통합·운영 자동화 5종·개선 5종 완료, `main`)
-> - **테스트 스위트**: `bun test ./tests/` → **70 pass / 0 fail** (13개 파일, 597 assertions, 실 `hc` 통합 테스트 포함)
+> - **최종 검증 시점**: `2026-12-13 20:03 KST`
+> - **상태**: **`v1.0 Feature-Complete (안정 운영 / Maintenance Mode)`** — 브릿지 자체 기능·안정성·관측성·자동화 완료. 이후는 실제 운영 중 장애·요구사항 발생 시에만 보완
+> - **기준 커밋**: `d1f44b1+` (Tier 1~3 프로덕션 고도화 8종 완료, `main`)
+> - **테스트 스위트**: `bun test ./tests/` → **76 pass / 0 fail** (14개 파일, 636 assertions, 실 `hc` 통합 테스트 포함)
+> - **실시간 대시보드**: `http://127.0.0.1:4190/` (`GET /healthz`, `/api/status`, `/api/runtime`, `/api/owner`, `/api/metrics`, `POST /api/trigger/github`)
 > - **관련 문서**: [README.md](file:///home/jm/autoloop/README.md) · [DESIGN.md](file:///home/jm/autoloop/DESIGN.md) · [WORKFLOW.md](file:///home/jm/autoloop/WORKFLOW.md) · [IMPROVEMENTS.md](file:///home/jm/autoloop/IMPROVEMENTS.md) · [OPTION2_HANDOFF.md](file:///home/jm/autoloop/OPTION2_HANDOFF.md)
 
 ---
@@ -132,6 +134,8 @@ flowchart TD
 | | [src/owner.ts](file:///home/jm/autoloop/src/owner.ts) | `[대표 결정]` 목록 조회 및 `owner-approved`/`hold` 라벨·코멘트 원클릭 적용 (`bun run owner`) |
 | | [src/digest.ts](file:///home/jm/autoloop/src/digest.ts) | 일일 KST 운영 다이제스트 자동 생성 (`state/reports/daily-YYYYMMDD.md`, `bun run digest`) |
 | | [src/deploy-pipeline.ts](file:///home/jm/autoloop/src/deploy-pipeline.ts) | Rollback-First 4단계(`snapshot→verify→apply/dry-run→post-verify`) 파이프라인 (`bun run deploy-plan`) |
+| | [src/server.ts](file:///home/jm/autoloop/src/server.ts) | 내장 로컬 HTTP 제어 API & 실시간 웹 대시보드 (`127.0.0.1:4190`, `GET /`, `/api/*`, `POST /api/trigger/*`) |
+| | [src/notify.ts](file:///home/jm/autoloop/src/notify.ts) | 쿨다운·중복 방지 로컬 이벤트 알림 라우터 (`state/notifications.jsonl`, `audit_log`) |
 | | [src/config.ts](file:///home/jm/autoloop/src/config.ts) / [src/types.ts](file:///home/jm/autoloop/src/types.ts) | `config/autoloop.default.json` 로드 및 전체 타입 정의 |
 | **트랙** | [src/tracks/goal.ts](file:///home/jm/autoloop/src/tracks/goal.ts) | 자연어 목표 → 2~5개 DAG 스텝 분해(AI/폴백), 완료 시 종합 보고서(`state/reports/<id>.md`) 합성 |
 | | [src/tracks/github.ts](file:///home/jm/autoloop/src/tracks/github.ts) | 9개 레포 스캔, Owner 경계 분류, `pr_fix`/`pr_inspect`/`pr_promote`/`ci_fix`/`issue_implement` 큐잉, Fail-Closed 머지 판정 |
@@ -302,4 +306,5 @@ bun -e 'import { AutoloopStore } from "./src/store.ts"; const s = new AutoloopSt
 | `2026-12-11 20:51` | `da1c44e+` | P0-1(좀비 `hc` run 정리), P0-2(Ovis `cwd` 동적 패인 매칭 및 설정 갱신), P0-3(`masked` 유닛 `suppressed` 처리) 구현·회귀 테스트 추가(30/30 pass)·`autoloop-bridge.service` 재시작 후 라이브 검증 완료 (헬스 6 unhealthy → 1 unhealthy, 슬롯 누수 2건 해소) |
 | `2026-12-11 23:11` | `da1c44e++` | P1-1(Hide 스폰 `gapKey` 정규화 + 재시도), P1-2(`hc`/`hided` 단절 복원력 검증), P1-3(워크트리 자동 GC `src/worktree-gc.ts` + `bun run gc`), P2-1(통합 런타임 제어 평면 `src/control-plane.ts` + `bun run runtime`), P2-2(헤드리스 미션 엔진 `src/mission.ts` + `bun run mission`), P2-3(워커 환경/훅 샌드박스 `src/sandbox.ts`) 완료 및 36/36 테스트·데몬 재시작 검증 |
 | `2026-12-13 14:30` | `1c1fac7` | `ovis-dinobot-tui` 오탐 제거(0 unhealthy 달성), `status` `Recently Completed` `completed_at DESC` 정렬 수정, `.gitignore` & `IMPROVEMENTS.md` 타임스탬프 노이즈 억제, `github:blocked` 24건 감사, `wl_f399767a` GC 정리, 헤드리스 미션 실전 E2E 검증, [OPTION2_HANDOFF.md](file:///home/jm/autoloop/OPTION2_HANDOFF.md) 작성 (38/38 테스트 통과) |
-| `2026-12-13 19:45` | `4919a7c+` | 개선 5종(5개 레포 `testCommand` 등록, `src/retention.ts` 로그·RAW 압축, Hide `waiting` 유예 90s 상향, `hc.ping` 1회 재시도, 레포/AI 타임아웃 설정화) + 자동화 5종(5대 제품 6개 HTTP 헬스 통합 → 20타깃 0 unhealthy, `bun run owner`, `bun run digest` 일일 자동 리포트, `bun run deploy-plan` Rollback-First 4단계, `bun run knowledge compact` 중복 114건 압축) 완료 (70/70 테스트 통과) |
+| `2026-12-13 19:45` | `d1f44b1` | 개선 5종(5개 레포 `testCommand` 등록, `src/retention.ts` 로그·RAW 압축, Hide `waiting` 유예 90s 상향, `hc.ping` 1회 재시도, 레포/AI 타임아웃 설정화) + 자동화 5종(5대 제품 6개 HTTP 헬스 통합 → 20타깃 0 unhealthy, `bun run owner`, `bun run digest` 일일 자동 리포트, `bun run deploy-plan` Rollback-First 4단계, `bun run knowledge compact` 중복 114건 압축) 완료 (70/70 테스트 통과) |
+| `2026-12-13 20:03` | `d1f44b1+` | **v1.0 Feature-Complete 달성**: Tier 1~3 프로덕션 고도화 8종 완료 — Per-Kind 워커 SLA 워치독, `pr.auto_fix_cap_reached` 헤드별 1회 중복제거, SQLite 유지보수·일일 온라인 백업(`VACUUM INTO`), 내장 HTTP 제어 API & 실시간 대시보드(`127.0.0.1:4190`), 즉시 트리거(`POST /api/trigger/github`), 쿨다운 이벤트 알림(`src/notify.ts`), Fair-Share 슬롯 예약 & AI 서킷 브레이커, 설정 검증·무중단 핫리로드 (76/76 테스트 통과, 20타깃 0 unhealthy) |

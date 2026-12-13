@@ -1,6 +1,16 @@
-import { existsSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import type { AutoloopStore } from "./store.ts";
 import type { AutoloopConfig } from "./types.ts";
+
+export interface DbMaintenanceResult {
+  healthEventsPruned: number;
+  auditLogPruned: number;
+  checkpointed: boolean;
+  backupPath: string | null;
+  backupsPruned: number;
+  errors: string[];
+}
 
 export interface StateRetentionResult {
   logRotated: boolean;
@@ -19,6 +29,12 @@ function dirSizeBytes(path: string): number {
   try {
     const st = statSync(path);
     if (!st.isDirectory()) return st.size;
+    const res = Bun.spawnSync(["du", "-sb", path], { stdout: "pipe", stderr: "ignore" });
+    if (res.exitCode === 0) {
+      const firstToken = new TextDecoder().decode(res.stdout).trim().split(/\s+/)[0];
+      const parsed = Number.parseInt(firstToken ?? "", 10);
+      if (Number.isFinite(parsed)) return parsed;
+    }
     let total = 0;
     for (const entry of readdirSync(path)) {
       total += dirSizeBytes(join(path, entry));
@@ -120,6 +136,74 @@ export function runStateRetention(
       } catch (err) {
         result.errors.push(`raw compress ${itemName}: ${String(err)}`);
       }
+    }
+  }
+
+  return result;
+}
+
+/**
+ * Perform SQLite maintenance:
+ * 1. Prune `health_events` and `audit_log` older than `retentionDays` (default 30d).
+ * 2. Run `PRAGMA wal_checkpoint(TRUNCATE)` to bound WAL size.
+ * 3. Create an online daily SQLite backup via `VACUUM INTO` (retaining latest `maxBackups`, default 7).
+ */
+export function runDbMaintenance(
+  store: AutoloopStore,
+  config: AutoloopConfig,
+  options?: { now?: number; retentionDays?: number; maxBackups?: number; skipBackup?: boolean },
+): DbMaintenanceResult {
+  const now = options?.now ?? Date.now();
+  const retentionDays = Math.max(1, options?.retentionDays ?? 30);
+  const maxBackups = Math.max(1, options?.maxBackups ?? 7);
+  const cutoffMs = now - retentionDays * 24 * 3600_000;
+
+  const result: DbMaintenanceResult = {
+    healthEventsPruned: 0,
+    auditLogPruned: 0,
+    checkpointed: false,
+    backupPath: null,
+    backupsPruned: 0,
+    errors: [],
+  };
+
+  try {
+    const hDel = store.db.run("DELETE FROM health_events WHERE created_at < ?", [cutoffMs]);
+    result.healthEventsPruned = Number(hDel.changes ?? 0);
+    const aDel = store.db.run("DELETE FROM audit_log WHERE created_at < ?", [cutoffMs]);
+    result.auditLogPruned = Number(aDel.changes ?? 0);
+  } catch (err) {
+    result.errors.push(`prune tables: ${String(err)}`);
+  }
+
+  try {
+    store.db.run("PRAGMA wal_checkpoint(TRUNCATE)");
+    result.checkpointed = true;
+  } catch (err) {
+    result.errors.push(`wal_checkpoint: ${String(err)}`);
+  }
+
+  if (!options?.skipBackup && config.dbPath !== ":memory:") {
+    try {
+      const backupsDir = join(config.stateDir, "backups");
+      mkdirSync(backupsDir, { recursive: true, mode: 0o700 });
+      const dateKst = new Date(now).toLocaleDateString("sv-SE", { timeZone: "Asia/Seoul" }).replace(/-/g, "");
+      const backupFile = join(backupsDir, `autoloop-${dateKst}.sqlite`);
+      if (!existsSync(backupFile)) {
+        const escaped = backupFile.replace(/'/g, "''");
+        store.db.run(`VACUUM INTO '${escaped}'`);
+        result.backupPath = backupFile;
+      }
+      const existing = readdirSync(backupsDir)
+        .filter((n) => /^autoloop-\d{8}\.sqlite$/.test(n))
+        .sort();
+      while (existing.length > maxBackups) {
+        const oldest = existing.shift()!;
+        rmSync(join(backupsDir, oldest), { force: true });
+        result.backupsPruned++;
+      }
+    } catch (err) {
+      result.errors.push(`sqlite backup: ${String(err)}`);
     }
   }
 

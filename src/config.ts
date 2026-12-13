@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import type { AutoloopConfig } from "./types.ts";
 
@@ -17,6 +17,49 @@ function deepMerge<T>(base: T, override: Record<string, unknown>): T {
     }
   }
   return out as T;
+}
+
+export function validateConfig(cfg: unknown): { ok: boolean; errors: string[] } {
+  const errors: string[] = [];
+  if (!isPlainObject(cfg)) {
+    return { ok: false, errors: ["config must be a JSON object"] };
+  }
+  const c = cfg as Partial<AutoloopConfig>;
+  if (typeof c.workspaceRoot !== "string" || !c.workspaceRoot.trim()) errors.push("workspaceRoot is required");
+  if (typeof c.stateDir !== "string" || !c.stateDir.trim()) errors.push("stateDir is required");
+  if (typeof c.dbPath !== "string" || !c.dbPath.trim()) errors.push("dbPath is required");
+  if (typeof c.tickIntervalSeconds !== "number" || c.tickIntervalSeconds < 5) {
+    errors.push("tickIntervalSeconds must be >= 5");
+  }
+  if (typeof c.maxConcurrentExecutions !== "number" || c.maxConcurrentExecutions < 1) {
+    errors.push("maxConcurrentExecutions must be >= 1");
+  }
+  if (!isPlainObject(c.github) || !Array.isArray(c.github.repos)) {
+    errors.push("github.repos must be an array");
+  }
+  if (!isPlainObject(c.health) || !Array.isArray(c.health.targets)) {
+    errors.push("health.targets must be an array");
+  }
+  return { ok: errors.length === 0, errors };
+}
+
+export function getConfigFilesMtimeMs(configPath?: string): number {
+  const defaultPath = resolve(import.meta.dir, "..", "config", "autoloop.default.json");
+  const localPath =
+    configPath ||
+    process.env.AUTOLOOP_CONFIG ||
+    resolve(import.meta.dir, "..", "config", "autoloop.local.json");
+  let latest = 0;
+  for (const p of [defaultPath, localPath]) {
+    if (p && existsSync(p)) {
+      try {
+        latest = Math.max(latest, statSync(p).mtimeMs);
+      } catch {
+        // ignore
+      }
+    }
+  }
+  return latest;
 }
 
 export function loadConfig(configPath?: string): AutoloopConfig {
@@ -45,5 +88,32 @@ export function loadConfig(configPath?: string): AutoloopConfig {
     config.agentBackend.dryDispatch = true;
   }
 
+  const check = validateConfig(config);
+  if (!check.ok) {
+    throw new Error(`Invalid autoloop config: ${check.errors.join("; ")}`);
+  }
+
   return config;
+}
+
+/**
+ * Hot-reload config in-place if default/local JSON files changed on disk and pass schema validation.
+ * On parse/validation error, preserves the currently running config without crashing the daemon.
+ */
+export function reloadConfigIfChanged(
+  current: AutoloopConfig,
+  lastMtimeMs: number,
+  configPath?: string,
+): { reloaded: boolean; mtimeMs: number; error?: string } {
+  const curMtime = getConfigFilesMtimeMs(configPath);
+  if (curMtime <= lastMtimeMs) {
+    return { reloaded: false, mtimeMs: lastMtimeMs };
+  }
+  try {
+    const next = loadConfig(configPath);
+    Object.assign(current, next);
+    return { reloaded: true, mtimeMs: curMtime };
+  } catch (err) {
+    return { reloaded: false, mtimeMs: curMtime, error: String(err) };
+  }
 }

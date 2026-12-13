@@ -18,6 +18,7 @@ import { AutoloopOrchestrator } from "./orchestrator.ts";
 import { applyOwnerDecision, listOwnerDecisions } from "./owner.ts";
 import { writeStatusReport } from "./report.ts";
 import { getStateDiskSummary, runStateRetention } from "./retention.ts";
+import { startAutoloopHttpServer } from "./server.ts";
 import { AutoloopStore } from "./store.ts";
 import { submitNaturalGoal } from "./tracks/goal.ts";
 import { pruneStaleWorktrees } from "./worktree-gc.ts";
@@ -117,6 +118,14 @@ async function cmdTick(argv: string[]): Promise<number> {
 async function cmdServe(): Promise<number> {
   const ctx = buildContext();
   let running = true;
+  const http = startAutoloopHttpServer({
+    config: ctx.config,
+    store: ctx.store,
+    hc: ctx.hc,
+    hide: ctx.hide,
+    herdr: ctx.herdr,
+    orchestrator: ctx.orchestrator,
+  });
   const stop = () => {
     running = false;
   };
@@ -124,7 +133,7 @@ async function cmdServe(): Promise<number> {
   process.on("SIGTERM", stop);
 
   console.log(
-    `[autoloop-bridge] started daemon pid=${process.pid} interval=${ctx.config.tickIntervalSeconds}s workspace=${ctx.config.workspaceRoot}`,
+    `[autoloop-bridge] started daemon pid=${process.pid} interval=${ctx.config.tickIntervalSeconds}s workspace=${ctx.config.workspaceRoot}${http.url ? ` http=${http.url}` : ""}`,
   );
 
   try {
@@ -145,6 +154,7 @@ async function cmdServe(): Promise<number> {
       }
     }
   } finally {
+    http.server?.stop(true);
     ctx.store.close();
   }
   console.log("[autoloop-bridge] stopped cleanly");

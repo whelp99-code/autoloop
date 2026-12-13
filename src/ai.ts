@@ -173,3 +173,66 @@ export async function runAiCliPrompt(
   ];
   return spawnAiOnce(DIRECT_OMO_BIN, directArgs, cwd, timeoutMs, false);
 }
+
+export interface AiCircuitState {
+  totalCalls: number;
+  successCalls: number;
+  failedCalls: number;
+  consecutiveFailures: number;
+  openUntil: number;
+  lastError: string | null;
+  avgLatencyMs: number;
+}
+
+export function isAiCircuitOpen(state: AiCircuitState | null | undefined, now = Date.now()): boolean {
+  return Boolean(state && state.openUntil > now);
+}
+
+/**
+ * Update AI CLI circuit breaker & rolling latency metrics.
+ * Opens circuit for `cooldownMs` (default 60s) once `consecutiveFailures >= threshold` (default 5).
+ */
+export function updateAiCircuitState(
+  prev: AiCircuitState | null | undefined,
+  outcome: { ok: boolean; latencyMs: number; error?: string | null },
+  options?: { now?: number; failureThreshold?: number; cooldownMs?: number },
+): AiCircuitState {
+  const now = options?.now ?? Date.now();
+  const threshold = Math.max(1, options?.failureThreshold ?? 5);
+  const cooldownMs = Math.max(1000, options?.cooldownMs ?? 60_000);
+
+  const base: AiCircuitState = prev ?? {
+    totalCalls: 0,
+    successCalls: 0,
+    failedCalls: 0,
+    consecutiveFailures: 0,
+    openUntil: 0,
+    lastError: null,
+    avgLatencyMs: 0,
+  };
+
+  const totalCalls = base.totalCalls + 1;
+  const avgLatencyMs = Math.round(((base.avgLatencyMs * base.totalCalls) + outcome.latencyMs) / totalCalls);
+  if (outcome.ok) {
+    return {
+      totalCalls,
+      successCalls: base.successCalls + 1,
+      failedCalls: base.failedCalls,
+      consecutiveFailures: 0,
+      openUntil: 0,
+      lastError: null,
+      avgLatencyMs,
+    };
+  }
+
+  const consecutiveFailures = base.consecutiveFailures + 1;
+  return {
+    totalCalls,
+    successCalls: base.successCalls,
+    failedCalls: base.failedCalls + 1,
+    consecutiveFailures,
+    openUntil: consecutiveFailures >= threshold ? now + cooldownMs : base.openUntil,
+    lastError: outcome.error ?? "ai_cli_failed",
+    avgLatencyMs,
+  };
+}

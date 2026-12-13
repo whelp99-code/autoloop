@@ -52,6 +52,9 @@ bun test                      # 전체 테스트 스위트 (tests/)
 /home/jm/autoloop/scripts/connect-hide.sh
 ```
 
+# 3. Autoloop 실시간 로컬 대시보드 & HTTP 제어 API (데몬 실행 시 자동 기동)
+#    http://127.0.0.1:4190/  (/healthz, /api/status, /api/runtime, /api/owner, /api/metrics, POST /api/trigger/github)
+
 ## 관련 문서
 
 - [PROJECT_MAP.md](./PROJECT_MAP.md) — **전체 기능·워크플로·실제 동작 검증 지도 & 로드맵 (Living Map)**

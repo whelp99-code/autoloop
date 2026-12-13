@@ -7,6 +7,11 @@
   "tickIntervalSeconds": 60,
   "leaseSeconds": 1800,
   "maxConcurrentExecutions": 4,
+  "server": {
+    "enabled": true,
+    "host": "127.0.0.1",
+    "port": 4190
+  },
   "agentBackend": {
     "primary": "hc",
     "hidePreferredWhenConnected": true,

@@ -431,12 +431,17 @@ export async function runGitHubScan(
             now - 24 * 3600_000,
           );
           if (localAvailable && recentFixCount >= maxFixRounds) {
-            store.audit(
-              "pr.auto_fix_cap_reached",
-              `${repoCfg.repo}#${pr.number}`,
-              { headRefOid: pr.headRefOid, recentFixCount, maxFixRounds, reason },
-              now,
-            );
+            const capKey = `gh:pr_cap_notified:${repoCfg.repo}#${pr.number}`;
+            const prevCap = store.getCursor<{ headRefOid?: string }>(capKey);
+            if (prevCap?.headRefOid !== pr.headRefOid) {
+              store.audit(
+                "pr.auto_fix_cap_reached",
+                `${repoCfg.repo}#${pr.number}`,
+                { headRefOid: pr.headRefOid, recentFixCount, maxFixRounds, reason },
+                now,
+              );
+              store.setCursor(capKey, { headRefOid: pr.headRefOid, at: now, reason }, now);
+            }
             continue;
           }
 
