@@ -307,7 +307,12 @@ export class AutoloopStore {
     return row ? this.mapWorkItem(row) : null;
   }
 
-  listWorkItems(filter?: { track?: TrackType; state?: WorkItemState; limit?: number }): WorkItem[] {
+  listWorkItems(filter?: {
+    track?: TrackType;
+    state?: WorkItemState;
+    limit?: number;
+    orderBy?: "priority" | "recent";
+  }): WorkItem[] {
     const clauses: string[] = [];
     const params: Array<string | number> = [];
     if (filter?.track) {
@@ -320,11 +325,13 @@ export class AutoloopStore {
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
     const limit = filter?.limit ?? 100;
+    const orderClause =
+      filter?.orderBy === "recent"
+        ? "ORDER BY COALESCE(completed_at, updated_at) DESC, created_at DESC"
+        : "ORDER BY priority DESC, created_at ASC";
     params.push(limit);
     const rows = this.db
-      .query(
-        `SELECT * FROM work_items ${where} ORDER BY priority DESC, created_at ASC LIMIT ?`,
-      )
+      .query(`SELECT * FROM work_items ${where} ${orderClause} LIMIT ?`)
       .all(...params) as Record<string, unknown>[];
     return rows.map((r) => this.mapWorkItem(r));
   }

@@ -39,7 +39,7 @@ async function isWorktreeClean(wtPath: string): Promise<boolean> {
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter(Boolean)
-    .filter((l) => !/^\?\?\s+(\.venv|\.pytest_cache|__pycache__|node_modules)(\/|$)/.test(l));
+    .filter((l) => !/^\?\?\s+(\.venv|\.pytest_cache|__pycache__|node_modules|\.omo|\.senpi)(\/|$)/.test(l));
   return nonCacheLines.length === 0;
 }
 

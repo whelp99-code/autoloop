@@ -16,11 +16,12 @@ export function writeStatusReport(
 
   const resolvedTick = lastTick ?? store.getCursor<TickSummary>("orchestrator:last_tick") ?? undefined;
   const counts = store.countsByTrackAndState();
-  const healthTargets = store.listHealthTargets();
+  const configuredTargetIds = new Set(config.health.targets.map((t) => t.id));
+  const healthTargets = store.listHealthTargets().filter((h) => configuredTargetIds.has(h.targetId));
   const gaps = store.listGaps();
   const activeRuns = store.listActiveRuns();
   const recentQueued = store.listWorkItems({ state: "queued", limit: 10 });
-  const recentCompleted = store.listWorkItems({ state: "completed", limit: 10 });
+  const recentCompleted = store.listWorkItems({ state: "completed", limit: 10, orderBy: "recent" });
   const knowledgeNotes = store.listKnowledgeNotes(5);
 
   const payload = {

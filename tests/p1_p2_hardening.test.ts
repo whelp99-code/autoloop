@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { GhAdapter } from "../src/adapters/gh.ts";
@@ -10,7 +10,7 @@ import { SlackReadAdapter } from "../src/adapters/slack.ts";
 import { SystemdHealthAdapter } from "../src/adapters/systemd.ts";
 import { loadConfig } from "../src/config.ts";
 import { collectUnifiedRuntimeSnapshot } from "../src/control-plane.ts";
-import { normalizeHideSpawnReason } from "../src/improvements.ts";
+import { normalizeHideSpawnReason, seedInitialGaps, writeImprovementsFile } from "../src/improvements.ts";
 import { createHeadlessMission, listHeadlessMissions } from "../src/mission.ts";
 import { AutoloopOrchestrator } from "../src/orchestrator.ts";
 import { buildWorkerSandboxEnv, STRIPPED_PARENT_HOOK_VARS } from "../src/sandbox.ts";
@@ -286,6 +286,48 @@ describe("P1 & P2 hardening: gap normalization, outage resilience, worktree GC, 
         expect(listed.length).toBe(1);
         expect(listed[0].missionId).toBe(created.missionId);
         expect(listed[0].stepsTotal).toBe(3);
+      } finally {
+        store.close();
+      }
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("writeImprovementsFile avoids rewriting IMPROVEMENTS.md when only the sync timestamp changed", () => {
+    const tmpRoot = mkdtempSync(join(tmpdir(), "autoloop-imp-"));
+    try {
+      const store = new AutoloopStore(":memory:");
+      try {
+        seedInitialGaps(store, 1000);
+        const path = writeImprovementsFile(store, tmpRoot);
+        const initial = readFileSync(path, "utf-8");
+        const fakeOld = initial.replace(
+          /^- 마지막 동기화\(KST\): `.*`$/m,
+          "- 마지막 동기화(KST): `2026-01-01 00:00:00 KST`",
+        );
+        writeFileSync(path, fakeOld, "utf-8");
+
+        // No gap data changed -> should preserve file without touching timestamp
+        writeImprovementsFile(store, tmpRoot);
+        expect(readFileSync(path, "utf-8")).toBe(fakeOld);
+
+        // Actual gap change -> should update file
+        store.upsertGap(
+          {
+            gapKey: "new-test-gap",
+            category: "workflow",
+            severity: "low",
+            title: "Test gap",
+            symptom: "sym",
+            rootCause: "rc",
+            option1Workaround: "w1",
+            option2Requirement: "r2",
+          },
+          2000,
+        );
+        writeImprovementsFile(store, tmpRoot);
+        expect(readFileSync(path, "utf-8")).toContain("new-test-gap");
       } finally {
         store.close();
       }

@@ -39,12 +39,6 @@
         "cwd": "/home/jm/.gajaegun/gajaeway/workspace"
       },
       {
-        "id": "dinobot",
-        "paneId": "wG:p1",
-        "expectedCmd": "dinobot",
-        "cwd": "/home/jm/.dinobot"
-      },
-      {
         "id": "omonyang",
         "paneId": "w14:p4",
         "expectedCmd": "오모냥",
@@ -298,16 +292,6 @@
         "owner": "legacy-bot",
         "autoRestart": false,
         "disableSentinel": "/home/jm/.omo/omonyang/recovery-omonyang.disabled"
-      },
-      {
-        "id": "ovis-dinobot-tui",
-        "kind": "ovis_pane",
-        "paneId": "wG:p1",
-        "expectedCmd": "dinobot",
-        "cwd": "/home/jm/.dinobot",
-        "owner": "legacy-bot",
-        "autoRestart": false,
-        "disableSentinel": "/home/jm/.omo/omonyang/recovery-dino.disabled"
       },
       {
         "id": "ovis-gajaegun",

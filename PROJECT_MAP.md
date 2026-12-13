@@ -2,10 +2,10 @@
 
 > **이 문서의 목적**: `/home/jm/autoloop` (`autoloop-bridge`)의 **모든 기능, 워크플로, 실제 동작 검증 상태, 현재 발견된 문제, 개발 우선순위**를 한눈에 파악하고 계속 업데이트하는 **살아있는 마스터 문서(Living Map)**입니다.
 >
-> - **최종 검증 시점**: `2026-12-11 23:11 KST`
-> - **기준 커밋**: `da1c44e` + P0 / P1 / P2-Bridge 완료 반영 (`main`)
-> - **테스트 스위트**: `bun test ./tests/` → **36 pass / 0 fail** (9개 파일, 343 assertions, 실 `hc` 통합 테스트 포함)
-> - **관련 문서**: [README.md](file:///home/jm/autoloop/README.md) · [DESIGN.md](file:///home/jm/autoloop/DESIGN.md) · [WORKFLOW.md](file:///home/jm/autoloop/WORKFLOW.md) · [IMPROVEMENTS.md](file:///home/jm/autoloop/IMPROVEMENTS.md)
+> - **최종 검증 시점**: `2026-12-13 14:30 KST`
+> - **기준 커밋**: `7a4e2bc+` (운영 위생·오탐 0건·Option 2 이관 명세 반영, `main`)
+> - **테스트 스위트**: `bun test ./tests/` → **38 pass / 0 fail** (9개 파일, 351 assertions, 실 `hc` 통합 테스트 포함)
+> - **관련 문서**: [README.md](file:///home/jm/autoloop/README.md) · [DESIGN.md](file:///home/jm/autoloop/DESIGN.md) · [WORKFLOW.md](file:///home/jm/autoloop/WORKFLOW.md) · [IMPROVEMENTS.md](file:///home/jm/autoloop/IMPROVEMENTS.md) · [OPTION2_HANDOFF.md](file:///home/jm/autoloop/OPTION2_HANDOFF.md)
 
 ---
 
@@ -22,7 +22,7 @@
 | **Track 1: Goal DAG** | 자연어 목표 AI 분해 → 병렬/의존 실행 → 보고서 | ✅ | ✅ 정상 | 누적 완료 140건 / 보류 16건 / 실패 4건 |
 | **Track 2: GitHub 자율 개발** | 9개 레포 PR 수정·이슈 구현·초안 승격·자동 머지 | ✅ | ✅ 정상 | 누적 완료 150건 / 보류 27건(대표 결정 포함) / 대기 4건 / 실행 중 2건 |
 | **Track 3: Backlog & Slack** | `backlog/inbox/` 파일 + Slack 읽기·봇 지연 큐 | ✅ | ✅ 정상 | 누적 완료 53건, 읽기 전용 안전 경계 유지 |
-| **Track 4: Health & Ovis** | 15개 타깃 60초 헬스체크 + 제한 복구 | ✅ | ⚠️ 주의 | **13 healthy / 1 suppressed(`omonyang-slack-listen` masked) / 1 unhealthy(`ovis-dinobot-tui` 패인 미기동)** — P0-2/P0-3 해결로 오탐 5건 해소 |
+| **Track 4: Health & Ovis** | 14개 타깃 60초 헬스체크 + 제한 복구 | ✅ | ✅ 정상 | **13 healthy / 1 suppressed(`omonyang-slack-listen` masked) / 0 unhealthy** — 미사용 `ovis-dinobot-tui` 제거로 오탐 0건 달성 |
 | **RAW → 지식화(FTS5)** | 실행 로그 아카이브 → `knowledge/*.md` 자동 증류 | ✅ | ✅ 정상 | 지식 카드 56건 누적, `log-turn` 인라인 기록 포함 (`hide memory`는 `GAP-011`로 비치명 스킵) |
 | **Gap 자동 추적기** | 운영 중 한계 자동 기록 → `IMPROVEMENTS.md` | ✅ | ✅ 정상 | 총 17건 추적 중 (`verified` 2 / `mitigated` 8 / `open` 7) |
 
@@ -208,18 +208,18 @@ flowchart TD
 
 ---
 
-### WF-4. 15개 타깃 헬스 감시 & 제한 복구 — ⚠️ 부분 주의 (13 healthy / 1 suppressed / 1 unhealthy)
+### WF-4. 14개 타깃 헬스 감시 & 제한 복구 — ✅ 정상 동작 (13 healthy / 1 suppressed / 0 unhealthy)
 
 - **정상 설계 흐름**:
-  - 매 60초 15개 타깃(`autoloop-owned` 4개 + `shared-runtime` 2개 + `legacy-bot` 9개) 프로브.
+  - 매 60초 14개 타깃(`autoloop-owned` 4개 + `shared-runtime` 2개 + `legacy-bot` 8개) 프로브.
   - `recovery*.disabled` 센티널 존재 또는 `LoadState=masked` 시 `suppressed` 처리.
   - `autoRestart: true` 타깃(`hided`, `hide-tailscale-proxy`, `doriface-host`, `herdr-core`)은 연속 2회 실패 시 `systemctl --user restart` (30분당 최대 3회, 쿨다운 120초).
   - `autoRestart: false` 타깃 또는 재시작 예산 소진 시 30분 버킷당 1회 `health_incident` 워크아이템 에스컬레이션(`journalctl` 진단 영수증 수집).
 - **검증 근거**: 단위 테스트 `tests/health_track.test.ts` (2/2 pass), `tests/herdr_bridge.test.ts` (3/3 pass).
-- **현재 라이브 상태 (`2026-12-11 20:51 KST`)**:
-  - **13 healthy**: `hided`, `hide-tailscale-proxy`, `doriface-host`, `herdr-core`, `herdr`, `dinobot`, `dinobot-ingress`, `dori-slack-watch`, `company-controller`, `ovis-dori`(`wX:p1`), `ovis-omonyang`(`w14:p4`), `ovis-gajaegun`(`w12:p1`), `ovis-superdori`(`w16:p1`).
+- **현재 라이브 상태 (`2026-12-13 14:30 KST`)**:
+  - **13 healthy**: `hided`, `hide-tailscale-proxy`, `doriface-host`, `herdr-core`, `herdr`, `dinobot`(:8786), `dinobot-ingress`, `dori-slack-watch`, `company-controller`, `ovis-dori`(`wX:p1`), `ovis-omonyang`(`w14:p4`), `ovis-gajaegun`(`w12:p1`), `ovis-superdori`(`w16:p1`).
   - **1 suppressed**: `omonyang-slack-listen` (`systemd=masked`).
-  - **1 unhealthy**: `ovis-dinobot-tui` (`wG:p1`, `/home/jm/.dinobot` 패인이 실제로 실행 중이지 않음 — `dinobot.service` HTTP `:8786`은 정상).
+  - **0 unhealthy**: 미사용 `ovis-dinobot-tui` 타깃 제거 완료(`dinobot.service` HTTP + `dinobot-ingress`로 모니터링 일원화).
 
 ---
 
@@ -260,6 +260,16 @@ flowchart TD
 | **P2-2** | **헤드리스 미션 엔진 (`clients=0`)** | `GAP-014` / [src/mission.ts](file:///home/jm/autoloop/src/mission.ts) | Electron/브라우저 UI 렌더러 없이 SQLite DAG로 3단계(`implement→review→verify`) 미션을 자율 실행하는 `bun run mission` 엔진 구현 | Hide 업스트림 자체의 `clients=0` ACL/Project Memory 개방(`GAP-001`, `GAP-011`) | ✅ 완료 |
 | **P2-3** | **워커 단위 훅/환경 샌드박싱** | `GAP-003` / [src/sandbox.ts](file:///home/jm/autoloop/src/sandbox.ts) | `worker.ts` 및 `ai.ts` 모든 서브프로세스에 `buildWorkerSandboxEnv()` 적용, 부모 세션 훅 변수(`HIDE_PANE_ID`, `CLAUDECODE`, `CODEX_THREAD_ID`, `HERDR_PANE_ID` 등) 완전 차단 | 호스트 전역 `~/.claude`/`~/.codex` 설정 파일 자체의 XDG 분리 | ✅ 완료 |
 
+### 🟢 운영 위생·대표 결정 체크리스트 (`2026-12-13` 감사 결과)
+
+- **대표 승인/보류 라벨 대기 (`owner`: 3건)** — 아래 3건만 `owner-approved` (+ `[대표 승인 범위]` 코멘트) 또는 `hold` 라벨 지정 시 즉시 자율 파이프라인 재개/정리:
+  1. `ai-crm-project-manager #79` — CRM 18·20: 보기 계정과 review-ui Next 15.5.28 (`production deploy`)
+  2. `ai-crm-project-manager #15` — core5: 노션→core5 증분 동기화 (`세무 구분`)
+  3. `Orca-JARVIS #129` — feat: 회사 업무 지도와 실제 작업·승인·아침저녁 요약 연결 (`production deploys`)
+- **기타 보류 (`github:blocked` 21건)**: 명시적 Hold PR 2건(`crm #67`, `dori #42`), 코드 외 작업(`not actionable`) 10건, 과거 PR 기술 블로커 9건.
+- **미커밋 워크트리 보호 (1건)**: `state/worktrees/wl_a2a41a9a-029--eff` (`mail-intelligence`, `autoloop/mail-5-goal2` 브랜치에 13개 수정 파일 존재 → GC가 의도적으로 보존, 필요 시 수동 검토 후 정리). `wl_f399767a-dae--cc8`는 `.omo` 캐시만 남아 `bun run gc`로 자동 정리 완료.
+- **Option 2 업스트림 이관**: [OPTION2_HANDOFF.md](file:///home/jm/autoloop/OPTION2_HANDOFF.md)에 `OPT2-01`~`OPT2-05` 5개 티켓과 완료 기준(AC) 정리 완료.
+
 ---
 
 ## 6. 지속 업데이트 & 회귀 검증 프로토콜
@@ -284,3 +294,4 @@ bun -e 'import { AutoloopStore } from "./src/store.ts"; const s = new AutoloopSt
 | `2026-12-11 20:43` | `da1c44e` | 최초 마스터 지도 작성. 전체 테스트 27/27 통과 확인. 라이브 검증으로 P0 3건(좀비 `work_runs` 2건 슬롯 누수, Ovis 패인 ID 드리프트 5,226회 실패, `omonyang-slack-listen` dead) 식별 |
 | `2026-12-11 20:51` | `da1c44e+` | P0-1(좀비 `hc` run 정리), P0-2(Ovis `cwd` 동적 패인 매칭 및 설정 갱신), P0-3(`masked` 유닛 `suppressed` 처리) 구현·회귀 테스트 추가(30/30 pass)·`autoloop-bridge.service` 재시작 후 라이브 검증 완료 (헬스 6 unhealthy → 1 unhealthy, 슬롯 누수 2건 해소) |
 | `2026-12-11 23:11` | `da1c44e++` | P1-1(Hide 스폰 `gapKey` 정규화 + 재시도), P1-2(`hc`/`hided` 단절 복원력 검증), P1-3(워크트리 자동 GC `src/worktree-gc.ts` + `bun run gc`), P2-1(통합 런타임 제어 평면 `src/control-plane.ts` + `bun run runtime`), P2-2(헤드리스 미션 엔진 `src/mission.ts` + `bun run mission`), P2-3(워커 환경/훅 샌드박스 `src/sandbox.ts`) 완료 및 36/36 테스트·데몬 재시작 검증 |
+| `2026-12-13 14:30` | `7a4e2bc+` | `ovis-dinobot-tui` 오탐 제거(0 unhealthy 달성), `status` `Recently Completed` `completed_at DESC` 정렬 수정, `.gitignore` & `IMPROVEMENTS.md` 타임스탬프 노이즈 억제, `github:blocked` 24건 감사, `wl_f399767a` GC 정리, 헤드리스 미션 실전 E2E 검증, [OPTION2_HANDOFF.md](file:///home/jm/autoloop/OPTION2_HANDOFF.md) 작성 (38/38 테스트 통과) |

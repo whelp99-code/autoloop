@@ -81,4 +81,46 @@ describe("AutoloopStore durable ledger", () => {
       store.close();
     }
   });
+
+  test("listWorkItems supports orderBy=recent so newest completed items appear first regardless of priority", () => {
+    const store = new AutoloopStore(":memory:");
+    try {
+      const olderHigh = store.enqueueWorkItem(
+        {
+          dedupeKey: "older-high",
+          track: "health",
+          kind: "health_incident",
+          source: "test",
+          title: "Old high-priority item",
+          description: "old",
+          priority: 95,
+        },
+        1000,
+      ).item;
+      store.finishWorkItem(olderHigh.id, "completed", { summary: "old done" }, 2000);
+
+      const newerLow = store.enqueueWorkItem(
+        {
+          dedupeKey: "newer-low",
+          track: "github",
+          kind: "pr_inspect",
+          source: "test",
+          title: "New lower-priority item",
+          description: "new",
+          priority: 45,
+        },
+        3000,
+      ).item;
+      store.finishWorkItem(newerLow.id, "completed", { summary: "new done" }, 5000);
+
+      const byPriority = store.listWorkItems({ state: "completed", limit: 10 });
+      expect(byPriority[0]?.id).toBe(olderHigh.id);
+
+      const byRecent = store.listWorkItems({ state: "completed", limit: 10, orderBy: "recent" });
+      expect(byRecent[0]?.id).toBe(newerLow.id);
+      expect(byRecent[1]?.id).toBe(olderHigh.id);
+    } finally {
+      store.close();
+    }
+  });
 });

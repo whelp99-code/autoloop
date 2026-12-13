@@ -1,4 +1,4 @@
-import { writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { AutoloopStore, UpsertGapInput } from "./store.ts";
 import type { HideBridgeSnapshot } from "./types.ts";
@@ -329,8 +329,19 @@ export function renderImprovementsMarkdown(store: AutoloopStore): string {
   return lines.join("\n");
 }
 
+function stripTimestampLine(md: string): string {
+  return md.replace(/^- 마지막 동기화\(KST\): `.*`$/m, "- 마지막 동기화(KST): `<ts>`");
+}
+
 export function writeImprovementsFile(store: AutoloopStore, workspaceRoot: string): string {
   const path = join(workspaceRoot, "IMPROVEMENTS.md");
-  writeFileSync(path, renderImprovementsMarkdown(store), "utf-8");
+  const next = renderImprovementsMarkdown(store);
+  if (existsSync(path)) {
+    const prev = readFileSync(path, "utf-8");
+    if (stripTimestampLine(prev) === stripTimestampLine(next)) {
+      return path;
+    }
+  }
+  writeFileSync(path, next, "utf-8");
   return path;
 }

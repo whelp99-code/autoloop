@@ -51,6 +51,7 @@ bun test                      # 전체 테스트 스위트 (tests/)
 ## 관련 문서
 
 - [PROJECT_MAP.md](./PROJECT_MAP.md) — **전체 기능·워크플로·실제 동작 검증 지도 & 로드맵 (Living Map)**
+- [OPTION2_HANDOFF.md](./OPTION2_HANDOFF.md) — **Option 2 통합 앱 업스트림 이관 티켓 5종 명세**
 - [WORKFLOW.md](./WORKFLOW.md) — AI 기반 운영 표준 워크플로 및 승인 경계
 - [DESIGN.md](./DESIGN.md) — 1안 브릿지 전체 구조 및 2안 통합 앱 청사진
 - [IMPROVEMENTS.md](./IMPROVEMENTS.md) — 1안 운영 갭 & 2안 요구사항 추적기

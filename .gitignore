@@ -9,6 +9,14 @@ state/latest-status.md
 state/doriterm-browser-profile/
 state/hide-browser-profile/
 state/hide-tool-home/
+state/backups/
+state/candidates/
+state/checkpoints/
+state/tmp/
+state/issue-*
+state/pr*-verify*
+.omo/
+.senpi/
 knowledge/*.md
 backlog/inbox/*
 !backlog/inbox/.gitkeep
