@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { AutoloopConfig } from "../types.ts";
 
 export interface GhPrSummary {
@@ -365,6 +366,100 @@ async function defaultGhExec(
   };
 }
 
+const OPEN_WORK_PROBE_FAILED = "github open-work probe failed";
+const OPEN_WORK_PROBE_LIMIT = 30;
+const OPEN_WORK_PROBE_FIELDS =
+  "hasIssuesEnabled pullRequests(first:5,states:[OPEN],orderBy:{field:UPDATED_AT,direction:DESC}){totalCount nodes{number updatedAt headRefOid isDraft}} issues(first:5,states:[OPEN],orderBy:{field:UPDATED_AT,direction:DESC}){totalCount nodes{number updatedAt}}";
+
+type OpenWorkTuple = readonly [
+  boolean,
+  number,
+  readonly (readonly [number, string, string, boolean])[],
+  number,
+  readonly (readonly [number, string])[],
+];
+
+function failOpenWorkProbe(): never {
+  throw new Error(OPEN_WORK_PROBE_FAILED);
+}
+
+function splitOpenWorkRepo(repo: string): readonly [string, string] {
+  const slash = repo.indexOf("/");
+  if (slash <= 0 || slash !== repo.lastIndexOf("/") || slash === repo.length - 1) failOpenWorkProbe();
+  return [repo.slice(0, slash), repo.slice(slash + 1)];
+}
+
+function openWorkProbeQuery(repos: readonly string[]): string {
+  const selections = repos.map((repo, index) => {
+    const [owner, name] = splitOpenWorkRepo(repo);
+    return `r${index}:repository(owner:${JSON.stringify(owner)},name:${JSON.stringify(name)}){${OPEN_WORK_PROBE_FIELDS}}`;
+  });
+  return `query{${selections.join(" ")}}`;
+}
+
+function readProbeNumber(value: unknown): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) failOpenWorkProbe();
+  return value;
+}
+
+function readProbeString(value: unknown): string {
+  if (typeof value !== "string" || !value.trim()) failOpenWorkProbe();
+  return value;
+}
+
+function readProbeBoolean(value: unknown): boolean {
+  if (typeof value !== "boolean") failOpenWorkProbe();
+  return value;
+}
+
+function readProbeConnection(value: unknown): { readonly totalCount: number; readonly nodes: readonly unknown[] } {
+  if (!isRecord(value) || !Array.isArray(value.nodes)) failOpenWorkProbe();
+  const totalCount = readProbeNumber(value.totalCount);
+  if (value.nodes.length !== Math.min(5, totalCount)) failOpenWorkProbe();
+  return { totalCount, nodes: value.nodes };
+}
+
+function projectOpenWork(node: unknown): OpenWorkTuple {
+  if (!isRecord(node)) failOpenWorkProbe();
+  if (!("hasIssuesEnabled" in node) || !("pullRequests" in node) || !("issues" in node)) failOpenWorkProbe();
+  const pullRequests = readProbeConnection(node.pullRequests);
+  const issues = readProbeConnection(node.issues);
+  const prTuples = pullRequests.nodes.map((item) => {
+    if (!isRecord(item) || !("number" in item) || !("updatedAt" in item) || !("headRefOid" in item) || !("isDraft" in item)) {
+      failOpenWorkProbe();
+    }
+    return [readProbeNumber(item.number), readProbeString(item.updatedAt), readProbeString(item.headRefOid), readProbeBoolean(item.isDraft)] as const;
+  });
+  const issueTuples = issues.nodes.map((item) => {
+    if (!isRecord(item) || !("number" in item) || !("updatedAt" in item)) failOpenWorkProbe();
+    return [readProbeNumber(item.number), readProbeString(item.updatedAt)] as const;
+  });
+  return [readProbeBoolean(node.hasIssuesEnabled), pullRequests.totalCount, prTuples, issues.totalCount, issueTuples];
+}
+
+function fingerprintOpenWork(tuple: OpenWorkTuple): string {
+  return createHash("sha256").update(JSON.stringify(tuple)).digest("hex");
+}
+
+function fingerprintsFromOpenWork(repos: readonly string[], stdout: string): Record<string, string> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stdout);
+  } catch {
+    failOpenWorkProbe();
+  }
+  if (!isRecord(parsed) || "errors" in parsed || !isRecord(parsed.data)) failOpenWorkProbe();
+  const out: Record<string, string> = {};
+  for (let index = 0; index < repos.length; index++) {
+    const alias = `r${index}`;
+    if (!(alias in parsed.data)) failOpenWorkProbe();
+    const repo = repos[index];
+    if (repo === undefined) failOpenWorkProbe();
+    out[repo] = fingerprintOpenWork(projectOpenWork(parsed.data[alias]));
+  }
+  return out;
+}
+
 export class GhAdapter {
   private readonly runner: GhRunner;
 
@@ -427,6 +522,21 @@ export class GhAdapter {
       return { ok: false, items: [], error };
     }
     return parseConsumedList(res.stdout, "issue", acceptIssueSummary);
+  }
+
+  /** One GraphQL read of open PRs and issues. SHA-256 hex per full repo name. */
+  async probeOpenWork(repos: string[]): Promise<Record<string, string>> {
+    if (repos.length === 0) return {};
+    if (repos.length > OPEN_WORK_PROBE_LIMIT) failOpenWorkProbe();
+    const query = openWorkProbeQuery(repos);
+    let res: { exitCode: number; stdout: string; stderr: string };
+    try {
+      res = await this.runner.exec(["api", "graphql", "-f", `query=${query}`], 10000);
+    } catch {
+      failOpenWorkProbe();
+    }
+    if (res.exitCode !== 0) failOpenWorkProbe();
+    return fingerprintsFromOpenWork(repos, res.stdout);
   }
 
   async listRecentRuns(repo: string, branch = "main"): Promise<{ ok: boolean; items: GhRunSummary[]; error?: string }> {

@@ -84,6 +84,7 @@
     "enabled": true,
     "ghBin": "/home/jm/.local/bin/gh",
     "scanIntervalSeconds": 300,
+    "changeProbeSeconds": 15,
     "maxNewTasksPerScan": 6,
     "autoCreateFixBranch": true,
     "autoPush": true,

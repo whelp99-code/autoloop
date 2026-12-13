@@ -308,12 +308,58 @@ function summarizeFailingChecks(pr: GhPrSummary): string[] {
   return failing;
 }
 
+interface ChangeProbeCursor {
+  at: number;
+  hashes: Record<string, string>;
+  failures: number;
+}
+
+export async function probeGitHubChanges(
+  config: AutoloopConfig,
+  store: AutoloopStore,
+  gh: GhAdapter,
+  now = Date.now(),
+): Promise<GitHubScanResult> {
+  const empty = { scannedRepos: 0, enqueued: 0, errors: [] as string[] };
+  const interval = config.github.changeProbeSeconds;
+  if (!config.github.enabled || !interval || !config.github.repos.length) return empty;
+  const key = "github:change_probe";
+  const prev = store.getCursor<ChangeProbeCursor>(key);
+  const delay = interval * 1000 * 2 ** Math.min(prev?.failures ?? 0, 4);
+  if (prev && now >= prev.at && now - prev.at < delay) return empty;
+
+  const repos = config.github.repos.map(r => r.repo);
+  let hashes: Record<string, string>;
+  try {
+    hashes = await gh.probeOpenWork(repos);
+  } catch {
+    store.setCursor(key, {
+      at: now, hashes: prev?.hashes ?? {}, failures: (prev?.failures ?? 0) + 1, error: "probe_failed",
+    }, now);
+    return { ...empty, errors: ["github change probe failed"] };
+  }
+
+  const changed = repos.filter(repo => prev?.hashes[repo] !== hashes[repo]);
+  const result = changed.length
+    ? await runGitHubScan(config, store, gh, now, true, new Set(changed))
+    : empty;
+  // A capped or failed pass can leave items unread even in its last repository.
+  const complete = result.errors.length === 0 && result.enqueued < config.github.maxNewTasksPerScan;
+  store.setCursor(key, {
+    at: now, hashes: complete ? hashes : prev?.hashes ?? {},
+    failures: result.errors.length ? (prev?.failures ?? 0) + 1 : 0,
+    changed, pending: !complete, scannedRepos: result.scannedRepos, enqueued: result.enqueued,
+  }, now);
+  return result;
+}
+
 export async function runGitHubScan(
   config: AutoloopConfig,
   store: AutoloopStore,
   gh: GhAdapter,
   now = Date.now(),
   force = false,
+  changedRepos?: ReadonlySet<string>,
 ): Promise<GitHubScanResult> {
   if (!config.github.enabled) {
     return { scannedRepos: 0, enqueued: 0, errors: [] };
@@ -334,6 +380,7 @@ export async function runGitHubScan(
   const retryCooldownMs = (config.github.failedRetryCooldownHours ?? 6) * 3600_000;
 
   for (const repoCfg of config.github.repos) {
+    if (changedRepos && !changedRepos.has(repoCfg.repo)) continue;
     if (enqueued >= cap) break;
     scannedRepos++;
 
@@ -601,8 +648,8 @@ export async function runGitHubScan(
 
     if (enqueued >= cap) break;
 
-    const runsRes = await gh.listRecentRuns(repoCfg.repo, repoCfg.defaultBranch || "main");
-    if (runsRes.ok && runsRes.items.length > 0) {
+    const runsRes = changedRepos ? null : await gh.listRecentRuns(repoCfg.repo, repoCfg.defaultBranch || "main");
+    if (runsRes?.ok && runsRes.items.length > 0) {
       const latest = runsRes.items[0];
       if (latest.conclusion === "failure" || latest.conclusion === "timed_out") {
         const res = store.enqueueWorkItem(
@@ -740,7 +787,10 @@ export async function runGitHubScan(
     }
   }
 
-  store.setCursor("github:last_scan", { at: now, scannedRepos, prsRead, issuesRead, issuesDisabled, enqueued, errors }, now);
+  store.setCursor(changedRepos ? "github:last_change_scan" : "github:last_scan", {
+    at: now, scannedRepos, prsRead, issuesRead, issuesDisabled, enqueued, errors,
+    ...(changedRepos ? { repos: [...changedRepos] } : {}),
+  }, now);
   return { scannedRepos, enqueued, errors };
 }
 

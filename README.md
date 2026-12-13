@@ -1,5 +1,11 @@
 # autoloop-bridge (`/home/jm/autoloop`)
 
+### PR·Issue 변경 감지
+
+`serve`는 기본 15초 간격으로 인증된 GitHub GraphQL 요청 한 번에 등록 저장소의 열린 PR·Issue 개수와 최근 갱신 항목(종류별 5건)을 비교합니다. 첫 확인에서는 현재 항목을 대조하고, 이후에는 변경된 저장소만 기존 승인·중복 방지 규칙으로 스캔합니다. 새 작업은 기존 실행 슬롯을 사용합니다. Webhook이 아니므로 GitHub 반영 지연, 실행 중인 스캔, API 오류, 큐 대기로 실제 처리 시간은 더 길어질 수 있습니다.
+
+`github.changeProbeSeconds`는 15 이상 정수로 조정하며 `0`이면 빠른 감지만 끕니다. 조회 실패 시 마지막 정상 기준을 유지하고 재시도 간격을 최대 16배로 늘립니다. CI·리뷰 등 빠른 조회에 포함되지 않은 변경은 별도 5분 주기 전체 스캔이 확인합니다. 운영 DB의 `sync_cursors`에서 `github:change_probe`(조회 상태), `github:last_change_scan`(마지막 변경 스캔), `github:last_scan`(전체 스캔)을 구별할 수 있습니다.
+
 **단일 입구(Doriterm `autoloop-hub` · `hc`)**에서 **도리텀(`doriface-host` + `hc`) + Hide(`hided`) + Ovis(`herdr` 봇들)**를 하나의 흐름으로 연결하고, 24시간 GitHub·백로그·헬스 루프와 **자연어 목표 자동 분해·실행·보고 + RAW→지식화**까지 처리하는 전용 브릿지 워크스페이스입니다.
 
 ## 아키텍처 요약

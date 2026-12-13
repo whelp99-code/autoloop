@@ -23,7 +23,7 @@ import { runDbMaintenance, runStateRetention } from "./retention.ts";
 import { pruneStaleWorktrees } from "./worktree-gc.ts";
 import type { AutoloopStore } from "./store.ts";
 import { runBacklogScan } from "./tracks/backlog.ts";
-import { evaluatePrAutoMergeEligibility, findRepoConfig, runGitHubScan } from "./tracks/github.ts";
+import { evaluatePrAutoMergeEligibility, findRepoConfig, probeGitHubChanges, runGitHubScan } from "./tracks/github.ts";
 import { synthesizeCompletedGoals } from "./tracks/goal.ts";
 import { runHealthSweep } from "./tracks/health.ts";
 import type { AutoloopConfig, ExecutionBackend, RepoConfig, TickSummary, WorkItem, WorkRun } from "./types.ts";
@@ -201,6 +201,7 @@ export function getKindHardTimeoutMs(kind: string): number {
 
 export class AutoloopOrchestrator {
   private lastConfigMtimeMs = getConfigFilesMtimeMs();
+  private scanTail: Promise<void> = Promise.resolve();
 
   constructor(private readonly deps: OrchestratorDeps) {}
 
@@ -1323,7 +1324,30 @@ export class AutoloopOrchestrator {
     };
   }
 
-  async tick(options?: { forceGithub?: boolean; now?: number }): Promise<TickSummary> {
+  // HTTP triggers and the daemon share the same scan cursor and worker slots.
+  private serializeScan<T>(action: () => Promise<T>): Promise<T> {
+    const result = this.scanTail.then(action);
+    this.scanTail = result.then(() => undefined, () => undefined);
+    return result;
+  }
+
+  checkGitHubChanges() {
+    return this.serializeScan(async () => {
+      const { config, store, gh, hide } = this.deps;
+      const result = await probeGitHubChanges(config, store, gh);
+      if (result.enqueued > 0) {
+        const snapshot = await hide.snapshot();
+        await this.dispatchQueuedItems(snapshot.accessState === "connected_act");
+      }
+      return result;
+    });
+  }
+
+  tick(options?: { forceGithub?: boolean; now?: number }): Promise<TickSummary> {
+    return this.serializeScan(() => this.runTick(options));
+  }
+
+  private async runTick(options?: { forceGithub?: boolean; now?: number }): Promise<TickSummary> {
     const startedAt = options?.now ?? Date.now();
     const reload = reloadConfigIfChanged(this.deps.config, this.lastConfigMtimeMs);
     this.lastConfigMtimeMs = reload.mtimeMs;

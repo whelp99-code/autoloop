@@ -115,6 +115,7 @@ export interface AutoloopConfig {
     enabled: boolean;
     ghBin: string;
     scanIntervalSeconds: number;
+    changeProbeSeconds?: number;
     maxNewTasksPerScan: number;
     autoCreateFixBranch: boolean;
     autoPush: boolean;

@@ -147,10 +147,17 @@ async function cmdServe(): Promise<number> {
         console.error(`[tick-error] ${String(err)}`);
       }
 
-      const sleepMs = Math.max(5, ctx.config.tickIntervalSeconds) * 1000;
-      const stepMs = 1000;
-      for (let waited = 0; waited < sleepMs && running; waited += stepMs) {
-        await new Promise((r) => setTimeout(r, stepMs));
+      const nextTick = Date.now() + Math.max(5, ctx.config.tickIntervalSeconds) * 1000;
+      while (running && Date.now() < nextTick) {
+        try {
+          const probe = await ctx.orchestrator.checkGitHubChanges();
+          if (probe.scannedRepos || probe.errors.length) {
+            console.log(`[github-probe] scanned=${probe.scannedRepos} enqueued=${probe.enqueued} errors=${probe.errors.length}`);
+          }
+        } catch (err) {
+          console.error(`[github-probe-error] ${String(err)}`);
+        }
+        if (running) await new Promise((r) => setTimeout(r, Math.min(1000, Math.max(0, nextTick - Date.now()))));
       }
     }
   } finally {

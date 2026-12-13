@@ -37,6 +37,10 @@ export function validateConfig(cfg: unknown): { ok: boolean; errors: string[] } 
   if (!isPlainObject(c.github) || !Array.isArray(c.github.repos)) {
     errors.push("github.repos must be an array");
   }
+  const probe = c.github?.changeProbeSeconds;
+  if (probe !== undefined && (!Number.isInteger(probe) || (probe !== 0 && probe < 15))) {
+    errors.push("github.changeProbeSeconds must be 0 (off) or an integer >= 15");
+  }
   if (!isPlainObject(c.health) || !Array.isArray(c.health.targets)) {
     errors.push("health.targets must be an array");
   }
