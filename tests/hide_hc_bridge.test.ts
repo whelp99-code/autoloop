@@ -256,8 +256,8 @@ describe("Hide adapter & Improvement gap tracker", () => {
       });
 
       const hc = new HcAdapter(cfg, {
-        async run() {
-          return { ok: true, exitCode: 0, stdout: "{}", stderr: "" };
+        async exec() {
+          return { exitCode: 0, stdout: "{}", stderr: "" };
         },
         async rpcHello() {
           return { ok: true, version: "0.1.22" };
