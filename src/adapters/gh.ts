@@ -47,9 +47,12 @@ export interface UnresolvedReviewThread {
   comments: Array<{ author: string; body: string }>;
 }
 
+export type ReadinessFailureClass = "partial" | "malformed" | "truncated" | "unavailable" | "identity" | "invalid_ci";
+
 export interface PrMergeReadiness {
   ok: boolean;
   error?: string;
+  failureClass?: ReadinessFailureClass;
   number: number;
   title: string;
   body: string;
@@ -72,6 +75,7 @@ export interface PrMergeReadiness {
   allowSquashMerge: boolean;
   allowRebaseMerge: boolean;
   commentsText: string[];
+  labels?: string[];
 }
 
 const PR_MERGE_READINESS_QUERY = `
@@ -93,7 +97,12 @@ query($owner:String!, $name:String!, $pr:Int!) {
       mergeable
       mergeStateStatus
       reviewDecision
+      labels(first:100) {
+        pageInfo { hasNextPage }
+        nodes { name }
+      }
       reviewThreads(first:50) {
+        pageInfo { hasNextPage }
         nodes {
           isResolved
           isOutdated
@@ -108,13 +117,16 @@ query($owner:String!, $name:String!, $pr:Int!) {
         }
       }
       comments(last:25) {
+        pageInfo { hasPreviousPage }
         nodes { body }
       }
       commits(last:1) {
+        pageInfo { hasPreviousPage }
         nodes {
           commit {
             statusCheckRollup {
               contexts(first:100) {
+                pageInfo { hasNextPage }
                 nodes {
                   __typename
                   ... on CheckRun { name status conclusion }
@@ -159,6 +171,166 @@ export function parseCodexHasUnresolvedFindings(comments: readonly string[], exp
 
 export interface GhRunner {
   exec(args: string[], timeoutMs?: number): Promise<{ exitCode: number; stdout: string; stderr: string }>;
+}
+
+const CHECK_RUN_STATUSES = new Set(["COMPLETED", "IN_PROGRESS", "QUEUED", "PENDING", "WAITING", "REQUESTED"]);
+const PASSING_CONCLUSIONS = new Set(["SUCCESS", "NEUTRAL", "SKIPPED"]);
+const FAILING_CONCLUSIONS = new Set(["FAILURE", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STALE", "STARTUP_FAILURE"]);
+const STATUS_STATES = new Set(["ERROR", "EXPECTED", "FAILURE", "PENDING", "SUCCESS"]);
+
+type CheckNode = {
+  __typename?: string;
+  name?: string;
+  context?: string;
+  status?: string;
+  conclusion?: string | null;
+  state?: string;
+};
+type PageConnection = {
+  nodes?: unknown;
+  pageInfo?: { hasNextPage?: boolean; hasPreviousPage?: boolean } | null;
+};
+
+const REVIEW_THREAD_CAP = 50;
+const COMMENT_CAP = 25;
+const CONTEXT_CAP = 100;
+const LABEL_CAP = 100;
+
+type ListResult<T> = { ok: true; items: T[] } | { ok: false; items: []; error: string };
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function partialGraphqlPayload(stdout: string): string | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stdout);
+  } catch {
+    return null;
+  }
+  if (!isRecord(parsed) || !Array.isArray(parsed.errors) || parsed.errors.length === 0 || !isRecord(parsed.data)) {
+    return null;
+  }
+  return parsed.errors
+    .map((item) => (isRecord(item) && typeof item.message === "string" && item.message ? item.message : "graphql error"))
+    .join("; ");
+}
+
+function validLabelList(value: unknown, required: boolean): boolean {
+  if (value === undefined) return !required;
+  if (value === null || !Array.isArray(value)) return false;
+  return value.every((item) => isRecord(item) && typeof item.name === "string");
+}
+
+function validRollup(value: unknown): boolean {
+  if (value == null) return true;
+  if (!Array.isArray(value)) return false;
+  return value.every((item) => isRecord(item));
+}
+
+function parseConsumedList<T>(stdout: string, label: string, accept: (item: unknown) => item is T): ListResult<T> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stdout);
+  } catch (err) {
+    return { ok: false, items: [], error: String(err) };
+  }
+  if (!Array.isArray(parsed) || !parsed.every(accept)) {
+    return { ok: false, items: [], error: `malformed ${label} list` };
+  }
+  return { ok: true, items: parsed };
+}
+
+function acceptPrSummary(item: unknown): item is GhPrSummary {
+  if (!isRecord(item)) return false;
+  if (typeof item.number !== "number" || !Number.isFinite(item.number)) return false;
+  if (typeof item.title !== "string") return false;
+  if (typeof item.isDraft !== "boolean") return false;
+  if (typeof item.headRefName !== "string" || item.headRefName.length === 0) return false;
+  if (typeof item.headRefOid !== "string") return false;
+  return validLabelList(item.labels, false) && validRollup(item.statusCheckRollup);
+}
+
+function acceptIssueSummary(item: unknown): item is GhIssueSummary {
+  if (!isRecord(item)) return false;
+  if (typeof item.number !== "number" || !Number.isFinite(item.number)) return false;
+  if (typeof item.title !== "string") return false;
+  return validLabelList(item.labels, true);
+}
+
+function commentNodeFault(node: unknown): string | null {
+  if (!isRecord(node)) return "malformed graphql: comments";
+  if (typeof node.body !== "string") return "malformed graphql: comments";
+  if (node.author == null) return null;
+  if (!isRecord(node.author)) return "malformed graphql: comments";
+  if (node.author.login != null && typeof node.author.login !== "string") return "malformed graphql: comments";
+  return null;
+}
+
+type ConnectionFault = { failureClass: "malformed" | "truncated"; error: string };
+
+function connectionFault(
+  conn: PageConnection | null | undefined,
+  label: string,
+  requiredFlag: "hasNextPage" | "hasPreviousPage",
+  cap: number,
+): ConnectionFault | null {
+  if (!conn || !Array.isArray(conn.nodes)) {
+    return { failureClass: "malformed", error: `malformed graphql: missing ${label} nodes` };
+  }
+  if (!Object.prototype.hasOwnProperty.call(conn, "pageInfo")) {
+    if (conn.nodes.length >= cap) {
+      return { failureClass: "truncated", error: `truncated graphql: ${label} cap without pageInfo` };
+    }
+    return null;
+  }
+  const page = conn.pageInfo;
+  if (page == null || typeof page !== "object") {
+    return { failureClass: "malformed", error: `malformed graphql: ${label} pageInfo` };
+  }
+  if (page.hasNextPage === true || page.hasPreviousPage === true) {
+    return { failureClass: "truncated", error: `truncated graphql: ${label}` };
+  }
+  if (page[requiredFlag] !== false) {
+    return { failureClass: "malformed", error: `malformed graphql: missing ${label} ${requiredFlag}` };
+  }
+  return null;
+}
+
+function classifyChecks(contexts: readonly CheckNode[]): { error?: string; failing: string[]; pending: string[] } {
+  const failing: string[] = [];
+  const pending: string[] = [];
+  for (const ctx of contexts) {
+    if (ctx.__typename === "CheckRun") {
+      const status = String(ctx.status ?? "").toUpperCase();
+      const name = ctx.name || "check";
+      if (!CHECK_RUN_STATUSES.has(status)) {
+        return { error: `invalid CI state: ${name} status ${ctx.status ?? ""}`, failing, pending };
+      }
+      if (status !== "COMPLETED") {
+        pending.push(`${name}=${status}`);
+        continue;
+      }
+      const conclusion = String(ctx.conclusion ?? "").toUpperCase();
+      if (PASSING_CONCLUSIONS.has(conclusion)) continue;
+      if (FAILING_CONCLUSIONS.has(conclusion)) {
+        failing.push(`${name}=${conclusion}`);
+        continue;
+      }
+      return { error: `invalid CI state: ${name} conclusion ${ctx.conclusion ?? ""}`, failing, pending };
+    }
+    if (ctx.__typename === "StatusContext") {
+      const name = ctx.context || "status";
+      const state = String(ctx.state ?? "").toUpperCase();
+      if (!STATUS_STATES.has(state)) return { error: `invalid CI state: ${name} ${ctx.state ?? ""}`, failing, pending };
+      if (state === "PENDING" || state === "EXPECTED") pending.push(`${name}=${state}`);
+      else if (state !== "SUCCESS") failing.push(`${name}=${state}`);
+      continue;
+    }
+    return { error: `invalid CI state: ${ctx.__typename ?? "unknown"}`, failing, pending };
+  }
+  return { failing, pending };
 }
 
 async function defaultGhExec(
@@ -206,49 +378,51 @@ export class GhAdapter {
   }
 
   async listOpenPrs(repo: string): Promise<{ ok: boolean; items: GhPrSummary[]; error?: string }> {
-    const res = await this.runner.exec([
-      "pr",
-      "list",
-      "-R",
-      repo,
-      "--state",
-      "open",
-      "--limit",
-      "20",
-      "--json",
-      "number,title,url,isDraft,headRefName,headRefOid,baseRefName,mergeable,reviewDecision,updatedAt,labels,statusCheckRollup",
-    ]);
-    if (res.exitCode !== 0) {
-      return { ok: false, items: [], error: res.stderr.trim() || `gh exit ${res.exitCode}` };
-    }
+    let res: { exitCode: number; stdout: string; stderr: string };
     try {
-      return { ok: true, items: JSON.parse(res.stdout) as GhPrSummary[] };
+      res = await this.runner.exec([
+        "pr",
+        "list",
+        "-R",
+        repo,
+        "--state",
+        "open",
+        "--limit",
+        "20",
+        "--json",
+        "number,title,url,isDraft,headRefName,headRefOid,baseRefName,mergeable,reviewDecision,updatedAt,labels,statusCheckRollup",
+      ]);
     } catch (err) {
       return { ok: false, items: [], error: String(err) };
     }
+    if (res.exitCode !== 0) {
+      return { ok: false, items: [], error: res.stderr.trim() || `gh exit ${res.exitCode}` };
+    }
+    return parseConsumedList(res.stdout, "pr", acceptPrSummary);
   }
 
   async listOpenIssues(repo: string): Promise<{ ok: boolean; items: GhIssueSummary[]; error?: string }> {
-    const res = await this.runner.exec([
-      "issue",
-      "list",
-      "-R",
-      repo,
-      "--state",
-      "open",
-      "--limit",
-      "100",
-      "--json",
-      "number,title,url,updatedAt,labels",
-    ]);
-    if (res.exitCode !== 0) {
-      return { ok: false, items: [], error: res.stderr.trim() || `gh exit ${res.exitCode}` };
-    }
+    let res: { exitCode: number; stdout: string; stderr: string };
     try {
-      return { ok: true, items: JSON.parse(res.stdout) as GhIssueSummary[] };
+      res = await this.runner.exec([
+        "issue",
+        "list",
+        "-R",
+        repo,
+        "--state",
+        "open",
+        "--limit",
+        "100",
+        "--json",
+        "number,title,url,updatedAt,labels",
+      ]);
     } catch (err) {
       return { ok: false, items: [], error: String(err) };
     }
+    if (res.exitCode !== 0) {
+      return { ok: false, items: [], error: res.stderr.trim() || `gh exit ${res.exitCode}` };
+    }
+    return parseConsumedList(res.stdout, "issue", acceptIssueSummary);
   }
 
   async listRecentRuns(repo: string, branch = "main"): Promise<{ ok: boolean; items: GhRunSummary[]; error?: string }> {
@@ -275,7 +449,12 @@ export class GhAdapter {
   }
 
   async listCommitStatuses(repo: string, sha: string): Promise<Array<{ context: string; state: string; description?: string }>> {
-    const res = await this.runner.exec(["api", `repos/${repo}/commits/${sha}/statuses`]);
+    let res: { exitCode: number; stdout: string; stderr: string };
+    try {
+      res = await this.runner.exec(["api", `repos/${repo}/commits/${sha}/statuses`]);
+    } catch {
+      return [];
+    }
     if (res.exitCode !== 0) return [];
     try {
       return JSON.parse(res.stdout) as Array<{ context: string; state: string; description?: string }>;
@@ -286,9 +465,10 @@ export class GhAdapter {
 
   /** Fetch PR mergeability, CI checks, unresolved review threads, and comments via GraphQL. */
   async inspectPrMergeReadiness(repo: string, prNumber: number): Promise<PrMergeReadiness> {
-    const baseFail = (error: string): PrMergeReadiness => ({
+    const baseFail = (error: string, failureClass: ReadinessFailureClass = "unavailable"): PrMergeReadiness => ({
       ok: false,
       error,
+      failureClass,
       number: prNumber,
       title: "",
       body: "",
@@ -317,24 +497,32 @@ export class GhAdapter {
       return baseFail(`invalid repo slug: ${repo}`);
     }
     const [owner, name] = parts;
-    const res = await this.runner.exec([
-      "api",
-      "graphql",
-      "-f",
-      `query=${PR_MERGE_READINESS_QUERY}`,
-      "-f",
-      `owner=${owner}`,
-      "-f",
-      `name=${name}`,
-      "-F",
-      `pr=${prNumber}`,
-    ]);
+    let res: { exitCode: number; stdout: string; stderr: string };
+    try {
+      res = await this.runner.exec([
+        "api",
+        "graphql",
+        "-f",
+        `query=${PR_MERGE_READINESS_QUERY}`,
+        "-f",
+        `owner=${owner}`,
+        "-f",
+        `name=${name}`,
+        "-F",
+        `pr=${prNumber}`,
+      ]);
+    } catch (err) {
+      return baseFail(String(err));
+    }
     if (res.exitCode !== 0) {
+      const partial = partialGraphqlPayload(res.stdout);
+      if (partial) return baseFail(partial, "partial");
       return baseFail(res.stderr.trim() || `gh graphql exit ${res.exitCode}`);
     }
 
     try {
       const payload = JSON.parse(res.stdout) as {
+        errors?: Array<{ message?: string }>;
         data?: {
           repository?: {
             mergeCommitAllowed?: boolean;
@@ -353,6 +541,10 @@ export class GhAdapter {
               mergeable: string;
               mergeStateStatus: string;
               reviewDecision: string | null;
+              labels?: {
+                pageInfo?: { hasNextPage?: boolean } | null;
+                nodes?: Array<{ name?: string }>;
+              };
               reviewThreads?: {
                 nodes?: Array<{
                   isResolved?: boolean;
@@ -386,13 +578,63 @@ export class GhAdapter {
         };
       };
 
+      if (Array.isArray(payload.errors) && payload.errors.length > 0) {
+        return baseFail(payload.errors.map((item) => item.message || "graphql error").join("; "), "partial");
+      }
+
       const repoNode = payload.data?.repository;
       const pr = repoNode?.pullRequest;
       if (!repoNode || !pr) {
         return baseFail(`PR #${prNumber} not found in ${repo}`);
       }
+      if (typeof pr.number !== "number" || !pr.state || !pr.headRefOid || !pr.mergeable || !pr.mergeStateStatus) {
+        return baseFail("malformed graphql: missing essential pullRequest fields", "malformed");
+      }
+      if (pr.number !== prNumber) return baseFail(`malformed graphql: pullRequest number ${pr.number} != ${prNumber}`, "malformed");
+      if (typeof pr.isDraft !== "boolean") return baseFail("malformed graphql: missing isDraft", "malformed");
+      const threadFault = connectionFault(pr.reviewThreads, "reviewThreads", "hasNextPage", REVIEW_THREAD_CAP);
+      if (threadFault) return baseFail(threadFault.error, threadFault.failureClass);
+      const commentFault = connectionFault(pr.comments, "comments", "hasPreviousPage", COMMENT_CAP);
+      if (commentFault) return baseFail(commentFault.error, commentFault.failureClass);
+      let labels: string[] | undefined;
+      if (Object.prototype.hasOwnProperty.call(pr, "labels")) {
+        if (pr.labels == null) return baseFail("malformed graphql: labels", "malformed");
+        const labelFault = connectionFault(pr.labels, "labels", "hasNextPage", LABEL_CAP);
+        if (labelFault) return baseFail(labelFault.error, labelFault.failureClass);
+        labels = [];
+        for (const node of pr.labels.nodes ?? []) {
+          if (!isRecord(node) || typeof node.name !== "string") return baseFail("malformed graphql: labels", "malformed");
+          labels.push(node.name);
+        }
+      }
+      if (!pr.commits || !Array.isArray(pr.commits.nodes)) {
+        return baseFail("malformed graphql: missing commits nodes", "malformed");
+      }
+      // Path B reconcile rewrites a merged PR as OPEN with mergeStateStatus UNKNOWN and no commits.
+      // A fresh OPEN response that claims any other merge state and has no commits is incomplete.
+      if (
+        pr.state === "OPEN" &&
+        pr.commits.nodes.length === 0 &&
+        String(pr.mergeStateStatus).toUpperCase() !== "UNKNOWN"
+      ) {
+        return baseFail("malformed graphql: missing commits for OPEN pullRequest", "malformed");
+      }
 
       const threads = pr.reviewThreads?.nodes ?? [];
+      for (const thread of threads) {
+        if (!thread || typeof thread.isResolved !== "boolean") return baseFail("malformed graphql: missing isResolved", "malformed");
+        if (thread.comments != null) {
+          if (!Array.isArray(thread.comments.nodes)) return baseFail("malformed graphql: comments", "malformed");
+          for (const node of thread.comments.nodes) {
+            const fault = commentNodeFault(node);
+            if (fault) return baseFail(fault, "malformed");
+          }
+        }
+      }
+      for (const node of pr.comments?.nodes ?? []) {
+        const fault = commentNodeFault(node);
+        if (fault) return baseFail(fault, "malformed");
+      }
       const unresolvedRaw = threads.filter((t) => t.isResolved === false);
       const unresolvedThreadCount = unresolvedRaw.length;
       const unresolvedThreads: UnresolvedReviewThread[] = unresolvedRaw.map((t) => ({
@@ -407,28 +649,22 @@ export class GhAdapter {
           })),
       }));
       const commentsText = (pr.comments?.nodes ?? []).map((c) => c.body ?? "").filter(Boolean);
-      const contexts = pr.commits?.nodes?.[0]?.commit?.statusCheckRollup?.contexts?.nodes ?? [];
-
-      const failingChecks: string[] = [];
-      const pendingChecks: string[] = [];
-      for (const ctx of contexts) {
-        if (ctx.__typename === "CheckRun") {
-          const checkName = ctx.name || "check";
-          if (ctx.status !== "COMPLETED") {
-            pendingChecks.push(`${checkName}=${ctx.status ?? "PENDING"}`);
-          } else if (!["SUCCESS", "NEUTRAL", "SKIPPED"].includes(String(ctx.conclusion ?? "").toUpperCase())) {
-            failingChecks.push(`${checkName}=${ctx.conclusion ?? "FAILED"}`);
-          }
-        } else {
-          const checkName = ctx.context || "status";
-          const st = String(ctx.state ?? "").toUpperCase();
-          if (st === "PENDING" || st === "EXPECTED") {
-            pendingChecks.push(`${checkName}=${st}`);
-          } else if (st !== "SUCCESS") {
-            failingChecks.push(`${checkName}=${st || "UNKNOWN"}`);
-          }
+      let contexts: CheckNode[] = [];
+      if (pr.commits.nodes.length > 0) {
+        const commit = pr.commits.nodes[0]?.commit;
+        if (!commit || !Object.prototype.hasOwnProperty.call(commit, "statusCheckRollup")) {
+          return baseFail("malformed graphql: missing statusCheckRollup", "malformed");
+        }
+        if (commit.statusCheckRollup != null) {
+          const contextFault = connectionFault(commit.statusCheckRollup.contexts, "contexts", "hasNextPage", CONTEXT_CAP);
+          if (contextFault) return baseFail(contextFault.error, contextFault.failureClass);
+          contexts = commit.statusCheckRollup.contexts?.nodes ?? [];
         }
       }
+      const classified = classifyChecks(contexts);
+      if (classified.error) return baseFail(classified.error, "invalid_ci");
+      const failingChecks = classified.failing;
+      const pendingChecks = classified.pending;
 
       return {
         ok: true,
@@ -437,7 +673,7 @@ export class GhAdapter {
         body: pr.body ?? "",
         url: pr.url ?? "",
         state: String(pr.state ?? ""),
-        isDraft: Boolean(pr.isDraft),
+        isDraft: pr.isDraft,
         baseRefName: pr.baseRefName ?? "",
         headRefName: pr.headRefName ?? "",
         headRefOid: pr.headRefOid ?? "",
@@ -454,6 +690,7 @@ export class GhAdapter {
         allowSquashMerge: Boolean(repoNode.squashMergeAllowed),
         allowRebaseMerge: Boolean(repoNode.rebaseMergeAllowed),
         commentsText,
+        ...(labels !== undefined ? { labels } : {}),
       };
     } catch (err) {
       return baseFail(String(err));
@@ -462,18 +699,23 @@ export class GhAdapter {
 
   /** Collect bounded failed GitHub Actions logs for a PR head commit to brief Hide remediation conductors. */
   async inspectFailedCiLogs(repo: string, headSha: string, maxRuns = 2): Promise<string[]> {
-    const runsRes = await this.runner.exec([
-      "run",
-      "list",
-      "-R",
-      repo,
-      "--commit",
-      headSha,
-      "--limit",
-      "8",
-      "--json",
-      "databaseId,name,conclusion,status,url",
-    ]);
+    let runsRes: { exitCode: number; stdout: string; stderr: string };
+    try {
+      runsRes = await this.runner.exec([
+        "run",
+        "list",
+        "-R",
+        repo,
+        "--commit",
+        headSha,
+        "--limit",
+        "8",
+        "--json",
+        "databaseId,name,conclusion,status,url",
+      ]);
+    } catch {
+      return [];
+    }
     if (runsRes.exitCode !== 0) return [];
     let runs: Array<{ databaseId: number; name: string; conclusion: string | null; url: string }> = [];
     try {
@@ -486,11 +728,51 @@ export class GhAdapter {
       .slice(0, maxRuns);
     const out: string[] = [];
     for (const run of failed) {
-      const logRes = await this.runner.exec(["run", "view", String(run.databaseId), "-R", repo, "--log-failed"], 25_000);
+      let logRes: { exitCode: number; stdout: string; stderr: string };
+      try {
+        logRes = await this.runner.exec(["run", "view", String(run.databaseId), "-R", repo, "--log-failed"], 25_000);
+      } catch (err) {
+        out.push(`### Workflow: ${run.name} (${run.url})\n${String(err)}`);
+        continue;
+      }
       const excerpt = `${logRes.stdout}\n${logRes.stderr}`.trim().slice(-2400);
       out.push(`### Workflow: ${run.name} (${run.url})\n${excerpt || "(no failed step log)"}`);
     }
     return out;
+  }
+
+  /** True when an open PR targets `branch`, false when the capped list is empty, null when the answer is uncertain. */
+  async hasOpenPrForBranch(repo: string, branch: string): Promise<boolean | null> {
+    let res: { exitCode: number; stdout: string; stderr: string };
+    try {
+      res = await this.runner.exec([
+        "pr",
+        "list",
+        "-R",
+        repo,
+        "--state",
+        "open",
+        "--head",
+        branch,
+        "--limit",
+        "1",
+        "--json",
+        "number",
+      ]);
+    } catch {
+      return null;
+    }
+    if (res.exitCode !== 0) return null;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(res.stdout);
+    } catch {
+      return null;
+    }
+    if (!Array.isArray(parsed) || parsed.length > 1) return null;
+    if (parsed.length === 0) return false;
+    const number = parsed[0] && typeof parsed[0] === "object" ? (parsed[0] as { number?: unknown }).number : undefined;
+    return typeof number === "number" && Number.isFinite(number) ? true : null;
   }
 
   /** Commits `branch` has on origin beyond `base`, or null when the branch or comparison is unavailable. */

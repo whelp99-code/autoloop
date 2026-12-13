@@ -21,10 +21,18 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-/** Detect explicit draft/test titles or explicit do-not-merge notices in PR metadata. */
+/** Detect explicit draft/test titles, label holds, or explicit do-not-merge notices in PR metadata. */
 export function detectPrHoldReason(
-  details: Pick<PrMergeReadiness, "title" | "body" | "baseRefName" | "commentsText">,
+  details: Pick<PrMergeReadiness, "title" | "body" | "baseRefName" | "commentsText"> & {
+    labels?: readonly string[];
+  },
 ): string | null {
+  const labels = details.labels;
+  if (labels) {
+    if (isDeferredIssue(details.title, labels)) return "blocked_deferred_label";
+    const boundary = ownerBoundaryCategory(details.title, labels);
+    if (boundary) return `blocked_owner_boundary_${boundary}`;
+  }
   const title = details.title.trim();
   if (/^(?:\[\s*(?:draft|wip|시험)\s*\]|\s*(?:draft|wip|시험)\s*:)/i.test(title)) {
     return "blocked_hold_title";
@@ -76,12 +84,48 @@ export function ownerBoundaryCategory(title: string, labels: readonly string[] =
   return OWNER_BOUNDARY_RULES.find((rule) => rule.pattern.test(text))?.category ?? null;
 }
 
+function readinessBlocksAutoFix(
+  readiness: PrMergeReadiness | null,
+  listed: { number: number; headRefOid: string },
+): boolean {
+  if (!readiness) return false;
+  // Only the existing list-only fallback can run without a successful inspection.
+  if (!readiness.ok) return readiness.failureClass !== "unavailable";
+  return (
+    readiness.isDraft ||
+    readiness.state !== "OPEN" ||
+    readiness.number !== listed.number ||
+    readiness.headRefOid !== listed.headRefOid
+  );
+}
+
 export function isDeferredIssue(title: string, labels: readonly string[]): boolean {
   return /\[\s*(?:deferred|보류)\s*\]/i.test(title) || labels.some((l) => DEFERRED_LABELS.has(l.toLowerCase()));
 }
 
 export function issueBranchName(issueNumber: number): string {
   return `autoloop/issue-${issueNumber}`;
+}
+
+const REVIEW_SKIP_LOCKFILES = new Set([
+  "package-lock.json",
+  "bun.lock",
+  "bun.lockb",
+  "yarn.lock",
+  "pnpm-lock.yaml",
+]);
+
+function isKnownLockfile(path: string): boolean {
+  const base = path.split("/").pop() ?? path;
+  return REVIEW_SKIP_LOCKFILES.has(base);
+}
+
+/** Skip only when the diff header is exactly `a/<known> b/<known>`. Extra tokens or an unparseable header stay reviewable. */
+function isExactLockfileDiff(part: string): boolean {
+  const headerLine = part.split("\n", 1)[0] ?? "";
+  const header = headerLine.match(/^diff --git a\/(\S+) b\/(\S+)$/);
+  if (!header) return false;
+  return isKnownLockfile(header[1]) && isKnownLockfile(header[2]);
 }
 
 /**
@@ -97,7 +141,7 @@ export function chunkPrDiff(
   const chunks: Array<{ files: string[]; text: string }> = [];
   for (const part of parts) {
     const file = part.match(/^diff --git a\/(\S+)/)?.[1] ?? "unknown";
-    if (/(^|\/)[^/]*lock[^/]*$/i.test(file)) continue;
+    if (isExactLockfileDiff(part)) continue;
     const size = Buffer.byteLength(part);
     if (size > maxBytes) return { ok: false, reason: `diff for ${file} is ${size} bytes, over the ${maxBytes}-byte review budget` };
     const last = chunks[chunks.length - 1];
@@ -341,7 +385,15 @@ export async function runGitHubScan(
 
         const uniqueFail = [...new Set(failingChecks)];
         const hasConflict = pr.mergeable === "CONFLICTING" || readiness?.mergeable === "CONFLICTING";
-        const holdReason = readiness?.ok ? detectPrHoldReason(readiness) : null;
+        const listHold = detectPrHoldReason({
+          title: pr.title,
+          body: "",
+          baseRefName: pr.baseRefName,
+          commentsText: [],
+          labels: prLabels,
+        });
+        const holdReason = readiness?.ok ? detectPrHoldReason(readiness) : listHold;
+        const readinessGap = readinessBlocksAutoFix(readiness, pr);
         const unresolvedCount = readiness?.ok ? readiness.unresolvedThreadCount : 0;
         const codexUnresolved = readiness?.ok ? readiness.codexHasUnresolvedFindings : false;
         const pendingCount = readiness?.ok ? readiness.pendingChecks.length : 0;
@@ -351,16 +403,13 @@ export async function runGitHubScan(
         const aiBlockedReason =
           aiBlockCursor?.headRefOid === pr.headRefOid ? (aiBlockCursor.reason ?? "ai_review_blocked") : null;
 
+        const failingOrConflict = uniqueFail.length > 0 || hasConflict;
         const hasTechnicalBlock =
           !holdReason &&
           !pr.isDraft &&
-          (uniqueFail.length > 0 ||
-            hasConflict ||
-            unresolvedCount > 0 ||
-            codexUnresolved ||
-            Boolean(aiBlockedReason));
+          (failingOrConflict || unresolvedCount > 0 || codexUnresolved || Boolean(aiBlockedReason));
 
-        if (hasTechnicalBlock || (!readiness?.ok && (uniqueFail.length > 0 || hasConflict))) {
+        if (!readinessGap && hasTechnicalBlock) {
           const reasonParts = [
             uniqueFail.length > 0 ? `failing checks: ${uniqueFail.join(", ")}` : "",
             hasConflict ? "merge conflict vs base" : "",
@@ -499,7 +548,8 @@ export async function runGitHubScan(
         } else if (
           pr.isDraft &&
           config.github.promoteSafeDrafts &&
-          !detectPrHoldReason({ title: pr.title, body: "", baseRefName: pr.baseRefName, commentsText: [] })
+          !failingOrConflict &&
+          !detectPrHoldReason({ title: pr.title, body: "", baseRefName: pr.baseRefName, commentsText: [], labels: prLabels })
         ) {
           const res = store.enqueueWorkItem(
             {
@@ -621,6 +671,21 @@ export async function runGitHubScan(
         const branchName = issueBranchName(issue.number);
         if (!config.github.autoImplementIssues || !localAvailable || !openPrBranches || openPrBranches.has(branchName)) {
           continue;
+        }
+        if (prRes.ok && prRes.items.length >= 20) {
+          let covered: boolean | null;
+          try {
+            covered = await gh.hasOpenPrForBranch(repoCfg.repo, branchName);
+          } catch (err) {
+            errors.push(`${repoCfg.repo} open PR list capped; branch lookup failed for ${branchName}: ${String(err)}`);
+            continue;
+          }
+          if (covered !== false) {
+            if (covered === null) {
+              errors.push(`${repoCfg.repo} open PR list capped; branch lookup failed for ${branchName}`);
+            }
+            continue;
+          }
         }
         const isPriorityBug = labels.some((l) => l.includes("bug") || l.includes("auto") || l.includes("ci"));
         const res = store.enqueueWorkItem(
