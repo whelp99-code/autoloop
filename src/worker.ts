@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { GhAdapter } from "./adapters/gh.ts";
+import { GhAdapter, type PrMergeReadiness } from "./adapters/gh.ts";
 import { HcAdapter } from "./adapters/hc.ts";
 import { redactHideSecrets } from "./adapters/hide.ts";
 import { runAiCliPrompt, stripOmoBalanceBanner } from "./ai.ts";
@@ -124,6 +124,68 @@ function readReceiptFindingsExcerpt(path: string | null, maxChars = 4000): strin
   } catch {
     return "";
   }
+}
+
+interface DraftPromotionOptions {
+  expectedHeadSha: string | null;
+  checkoutHeadSha: string | null;
+  hasLocalTestCommand: boolean;
+  localVerifyPassed: boolean | null;
+}
+
+/** Fail-closed decision for `gh pr ready`. Does not perform I/O. */
+function decideDraftPromotion(
+  readiness: PrMergeReadiness,
+  options: DraftPromotionOptions,
+): { action: "already_ready" | "blocked" | "failed" | "promote"; reason: string; blocker: string | null } {
+  if (!readiness.ok) {
+    return { action: "failed", reason: "inspect_failed", blocker: "inspect failed" };
+  }
+  if (!readiness.isDraft) {
+    return { action: "already_ready", reason: "already_ready", blocker: null };
+  }
+  if (readiness.state.toUpperCase() !== "OPEN") {
+    return { action: "blocked", reason: "pr_not_open", blocker: `pr not open (${readiness.state || "unknown"})` };
+  }
+  if (readiness.headRefOid !== options.expectedHeadSha) {
+    return { action: "blocked", reason: "head_moved", blocker: "head moved since scan" };
+  }
+  const holdReason = detectPrHoldReason(readiness);
+  if (holdReason) {
+    return { action: "blocked", reason: holdReason, blocker: holdReason };
+  }
+  if (readiness.failingChecks.length > 0) {
+    return {
+      action: "blocked",
+      reason: "failing_checks",
+      blocker: `failing checks: ${readiness.failingChecks.slice(0, 3).join(", ")}`,
+    };
+  }
+  if (readiness.pendingChecks.length > 0) {
+    return { action: "failed", reason: "checks_pending", blocker: "checks still pending" };
+  }
+  if (
+    options.hasLocalTestCommand &&
+    options.checkoutHeadSha !== null &&
+    options.checkoutHeadSha !== options.expectedHeadSha
+  ) {
+    return { action: "blocked", reason: "checkout_head_mismatch", blocker: "checkout HEAD mismatch" };
+  }
+  if (options.hasLocalTestCommand && options.localVerifyPassed !== true) {
+    return {
+      action: "blocked",
+      reason: "local_verify_missing",
+      blocker: "local verification required but missing",
+    };
+  }
+  if (readiness.totalChecks === 0 && options.localVerifyPassed !== true) {
+    return {
+      action: "blocked",
+      reason: "no_ci_without_local_verify",
+      blocker: "no CI checks and local verification did not pass",
+    };
+  }
+  return { action: "promote", reason: "promote", blocker: null };
 }
 
 async function runWorker(): Promise<number> {
@@ -270,7 +332,18 @@ async function runWorker(): Promise<number> {
         details.url = url;
       }
 
-      const installCmd = testCmd && existsSync(join(cwd, ".git")) ? dependencyInstallCommand(cwd) : null;
+      const guardedLocalCheck =
+        Boolean(testCmd) && (item.kind === "pr_promote" || item.kind === "pr_inspect" || item.kind === "pr_fix");
+      let checkoutHeadSha: string | null = null;
+      if (guardedLocalCheck && existsSync(join(cwd, ".git"))) {
+        const head = await execShell("git rev-parse HEAD", cwd, 10_000);
+        checkoutHeadSha = head.exitCode === 0 ? head.stdout.trim() : null;
+        details.checkoutHeadSha = checkoutHeadSha;
+      }
+      const checkoutMismatch = guardedLocalCheck && existsSync(join(cwd, ".git")) && checkoutHeadSha !== item.headSha;
+
+      const installCmd =
+        !checkoutMismatch && testCmd && existsSync(join(cwd, ".git")) ? dependencyInstallCommand(cwd) : null;
       let installFailed = false;
       if (installCmd) {
         const inst = await execShell(installCmd, cwd, 600_000);
@@ -287,7 +360,11 @@ async function runWorker(): Promise<number> {
         );
       }
 
-      if (installFailed) {
+      if (checkoutMismatch) {
+        outcome = "blocked";
+        details.headCheck = "checkout_head_mismatch";
+        summary = `Skipped local verification: checkout HEAD mismatch on ${item.repo ?? ""} ${item.targetRef ?? ""}`;
+      } else if (installFailed) {
         outcome = "failed";
         details.localVerifyPassed = false;
         summary = `Dependency install failed (${installCmd}) on ${item.repo} ${item.targetRef}`;
@@ -321,30 +398,31 @@ async function runWorker(): Promise<number> {
 
       if (item.kind === "pr_promote" && prNum && repo && outcome !== "failed") {
         const readiness = await new GhAdapter(config).inspectPrMergeReadiness(repo, prNum);
-        const blocker = !readiness.ok
-          ? `inspect failed: ${readiness.error ?? "unknown"}`
-          : !readiness.isDraft
-            ? null
-            : readiness.headRefOid !== item.headSha
-              ? "head moved since scan"
-              : (detectPrHoldReason(readiness) ??
-                (readiness.failingChecks.length > 0
-                  ? `failing checks: ${readiness.failingChecks.slice(0, 3).join(", ")}`
-                  : readiness.pendingChecks.length > 0
-                    ? "checks still pending"
-                    : null));
-        if (readiness.ok && !readiness.isDraft) {
+        const localVerifyPassed = typeof details.localVerifyPassed === "boolean" ? details.localVerifyPassed : null;
+        const decision = decideDraftPromotion(readiness, {
+          expectedHeadSha: item.headSha,
+          checkoutHeadSha,
+          hasLocalTestCommand: Boolean(testCmd),
+          localVerifyPassed,
+        });
+        details.promotionReason = decision.reason;
+        if (decision.action === "already_ready") {
           summary = `PR #${prNum} is already ready; the merge gate handles it`;
-        } else if (blocker) {
-          outcome = blocker === "checks still pending" || blocker.startsWith("inspect failed") ? "failed" : "blocked";
-          summary = `Draft PR #${prNum} not promoted (${blocker})`;
-        } else {
+        } else if (decision.action === "promote") {
           const ready = await execShell(`${config.github.ghBin} pr ready ${prNum} -R ${repo}`, cwd, 25_000);
           outcome = ready.exitCode === 0 ? "completed" : "failed";
+          if (ready.exitCode !== 0) details.promotionReason = "gh_pr_ready_failed";
           summary =
             ready.exitCode === 0
               ? `Promoted draft PR #${prNum} to ready (no hold, checks green${testCmd ? ", local verify passed" : ""})`
               : `gh pr ready failed (exit ${ready.exitCode}): ${ready.stderr.trim().slice(0, 160)}`;
+        } else {
+          const blocker =
+            decision.reason === "inspect_failed"
+              ? `inspect failed: ${readiness.error ?? "unknown"}`
+              : (decision.blocker ?? decision.reason);
+          outcome = decision.action === "failed" ? "failed" : "blocked";
+          summary = `Draft PR #${prNum} not promoted (${blocker})`;
         }
         sections.push("## Draft Promotion", `- ${summary}`, "");
       }
