@@ -326,6 +326,9 @@ export async function runGitHubScan(
 
   let enqueued = 0;
   let scannedRepos = 0;
+  let prsRead = 0;
+  let issuesRead = 0;
+  const issuesDisabled: string[] = [];
   const errors: string[] = [];
   const cap = config.github.maxNewTasksPerScan;
   const retryCooldownMs = (config.github.failedRetryCooldownHours ?? 6) * 3600_000;
@@ -339,6 +342,7 @@ export async function runGitHubScan(
     if (!prRes.ok) {
       errors.push(`${repoCfg.repo} PRs: ${prRes.error}`);
     } else {
+      prsRead += prRes.items.length;
       if (prRes.items.length < 20) {
         settleClosedOwnerDecisions(store, repoCfg.repo, "pr#", new Set(prRes.items.map((pr) => pr.number)), now);
       }
@@ -632,9 +636,12 @@ export async function runGitHubScan(
     if (enqueued >= cap) break;
 
     const issuesRes = await gh.listOpenIssues(repoCfg.repo);
-    if (!issuesRes.ok) {
+    if (issuesRes.issuesDisabled) {
+      issuesDisabled.push(repoCfg.repo);
+    } else if (!issuesRes.ok) {
       errors.push(`${repoCfg.repo} issues: ${issuesRes.error}`);
     } else {
+      issuesRead += issuesRes.items.length;
       if (issuesRes.items.length < 100) {
         settleClosedOwnerDecisions(store, repoCfg.repo, "issue#", new Set(issuesRes.items.map((issue) => issue.number)), now);
       }
@@ -728,7 +735,7 @@ export async function runGitHubScan(
     }
   }
 
-  store.setCursor("github:last_scan", { at: now, scannedRepos, enqueued, errors }, now);
+  store.setCursor("github:last_scan", { at: now, scannedRepos, prsRead, issuesRead, issuesDisabled, enqueued, errors }, now);
   return { scannedRepos, enqueued, errors };
 }
 

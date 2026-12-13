@@ -7,6 +7,44 @@ import { AutoloopStore } from "../src/store.ts";
 import { chunkPrDiff, detectPrHoldReason, evaluatePrAutoMergeEligibility, runGitHubScan } from "../src/tracks/github.ts";
 import type { PrMergeReadiness } from "../src/adapters/gh.ts";
 
+test("disabled Issues preserves decisions and is distinct from an empty list or permission error", async () => {
+  const cfg = loadConfig();
+  const repo = "acme/demo";
+  cfg.github.repos = [{ repo, localPath: "", defaultBranch: "main", testCommand: "" }];
+  const store = new AutoloopStore(":memory:");
+  let response = {
+    exitCode: 0,
+    stdout: JSON.stringify([{ number: 12, title: "Deploy to production", labels: [{ name: "needs-owner" }], url: "https://github.com/acme/demo/issues/12", updatedAt: "2026-12-13T00:00:00Z" }]),
+    stderr: "",
+  };
+  const gh = new GhAdapter(cfg, {
+    async exec(args) {
+      return args[0] === "issue" ? response : { exitCode: 0, stdout: "[]", stderr: "" };
+    },
+  });
+  const scan = (now: number) => runGitHubScan(cfg, store, gh, now, true);
+  const decision = () => store.listWorkItems({ track: "github" }).find(item => item.kind === "owner_decision");
+  try {
+    await scan(1000);
+    expect(decision()?.state).toBe("blocked");
+    expect(store.getCursor("github:last_scan")).toMatchObject({ prsRead: 0, issuesRead: 1 });
+    response = { exitCode: 1, stdout: "", stderr: `the '${repo}' repository has disabled issues\n` };
+    expect((await scan(2000)).errors).toEqual([]);
+    expect(store.getCursor("github:last_scan")).toMatchObject({ issuesDisabled: [repo], issuesRead: 0 });
+    expect(decision()?.state).toBe("blocked");
+    response.stderr = "permission denied";
+    expect((await scan(3000)).errors).toEqual(["acme/demo issues: permission denied"]);
+    expect(decision()?.state).toBe("blocked");
+    response = { exitCode: 0, stdout: "[]", stderr: "" };
+    await scan(4000);
+    expect(decision()?.state).toBe("cancelled");
+    expect(decision()?.resultSummary).toBe("Issue is no longer open");
+    expect(store.getCursor("github:last_scan")).toMatchObject({ issuesDisabled: [] });
+  } finally {
+    store.close();
+  }
+});
+
 function fileDiff(name: string, bytes: number): string {
   return `diff --git a/${name} b/${name}\n${"+".repeat(bytes)}\n`;
 }

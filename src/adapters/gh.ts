@@ -401,7 +401,7 @@ export class GhAdapter {
     return parseConsumedList(res.stdout, "pr", acceptPrSummary);
   }
 
-  async listOpenIssues(repo: string): Promise<{ ok: boolean; items: GhIssueSummary[]; error?: string }> {
+  async listOpenIssues(repo: string): Promise<{ ok: boolean; items: GhIssueSummary[]; error?: string; issuesDisabled?: boolean }> {
     let res: { exitCode: number; stdout: string; stderr: string };
     try {
       res = await this.runner.exec([
@@ -420,7 +420,11 @@ export class GhAdapter {
       return { ok: false, items: [], error: String(err) };
     }
     if (res.exitCode !== 0) {
-      return { ok: false, items: [], error: res.stderr.trim() || `gh exit ${res.exitCode}` };
+      const error = res.stderr.trim() || `gh exit ${res.exitCode}`;
+      if (error === `the '${repo}' repository has disabled issues`) {
+        return { ok: false, items: [], error, issuesDisabled: true };
+      }
+      return { ok: false, items: [], error };
     }
     return parseConsumedList(res.stdout, "issue", acceptIssueSummary);
   }
