@@ -291,3 +291,66 @@ export async function recordInlineHubTurn(
     hideSynced: hideRes.synced,
   };
 }
+
+/**
+ * Deduplicate repetitive observations inside each knowledge note, keep the most recent
+ * `maxEntriesPerTopic` unique high-signal blocks, and regenerate `knowledge/*.md` + `index.md`.
+ */
+export function compactKnowledgeNotes(
+  config: AutoloopConfig,
+  store: AutoloopStore,
+  options?: { maxEntriesPerTopic?: number; now?: number },
+): { topicsScanned: number; topicsCompacted: number; entriesRemoved: number } {
+  const maxEntries = Math.max(1, options?.maxEntriesPerTopic ?? 12);
+  const now = options?.now ?? Date.now();
+  const notes = store.listKnowledgeNotes(500);
+  let topicsCompacted = 0;
+  let entriesRemoved = 0;
+
+  for (const note of notes) {
+    const blocks = note.contentMd
+      .split(/(?=^### \[)/m)
+      .map((b) => b.trim())
+      .filter(Boolean);
+    if (blocks.length <= 1) continue;
+
+    const seenSummaries = new Set<string>();
+    const kept: string[] = [];
+    for (const block of blocks) {
+      const sumMatch = /- \*\*Outcome Summary\*\*:\s*(.+)/.exec(block);
+      const sig = (sumMatch?.[1] ?? block.slice(0, 120))
+        .toLowerCase()
+        .replace(/wl_[a-f0-9-]+/g, "<id>")
+        .replace(/\s+/g, " ")
+        .trim();
+      if (seenSummaries.has(sig)) {
+        entriesRemoved++;
+        continue;
+      }
+      seenSummaries.add(sig);
+      kept.push(block);
+      if (kept.length >= maxEntries) {
+        entriesRemoved += Math.max(0, blocks.length - seenSummaries.size - (kept.length - seenSummaries.size));
+        break;
+      }
+    }
+
+    const compactedBody = kept.join("\n\n");
+    if (compactedBody !== note.contentMd.trim()) {
+      store.upsertKnowledgeNote(
+        {
+          topicKey: note.topicKey,
+          title: note.title,
+          repo: note.repo,
+          summary: note.summary,
+          contentMd: compactedBody,
+        },
+        now,
+      );
+      topicsCompacted++;
+    }
+  }
+
+  writeKnowledgeFiles(config, store);
+  return { topicsScanned: notes.length, topicsCompacted, entriesRemoved };
+}

@@ -143,8 +143,17 @@ export class HcAdapter {
     };
   }
 
-  async ping(): Promise<{ ok: boolean; version?: string; error?: string }> {
-    return this.runner.rpcHello(this.config.agentBackend.hcSocketPath);
+  async ping(options?: { retries?: number; retryDelayMs?: number }): Promise<{ ok: boolean; version?: string; error?: string }> {
+    const retries = Math.max(0, options?.retries ?? 1);
+    const retryDelayMs = Math.max(0, options?.retryDelayMs ?? 400);
+    let last = await this.runner.rpcHello(this.config.agentBackend.hcSocketPath);
+    for (let attempt = 0; !last.ok && attempt < retries; attempt++) {
+      if (retryDelayMs > 0) {
+        await new Promise((r) => setTimeout(r, retryDelayMs));
+      }
+      last = await this.runner.rpcHello(this.config.agentBackend.hcSocketPath);
+    }
+    return last;
   }
 
   async listTerminals(all = true): Promise<HcTerminalRecord[]> {

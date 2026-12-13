@@ -266,9 +266,10 @@ async function runWorker(): Promise<number> {
           .filter(Boolean)
           .join("\n\n");
 
+        const aiStepTimeoutMs = Math.max(60, config.hub.aiStepTimeoutSeconds ?? 360) * 1000;
         const aiRes = await runAiCliPrompt(config.hub.plannerBin, prompt, cwd, {
           allowTools: true,
-          timeoutMs: 240_000,
+          timeoutMs: aiStepTimeoutMs,
         });
         const cleanOut = sanitizeWorkerOutput(aiRes.stdout);
         const cleanErr = sanitizeWorkerOutput(aiRes.stderr);
@@ -369,7 +370,12 @@ async function runWorker(): Promise<number> {
         details.localVerifyPassed = false;
         summary = `Dependency install failed (${installCmd}) on ${item.repo} ${item.targetRef}`;
       } else if (testCmd && existsSync(join(cwd, ".git"))) {
-        const testRes = await execShell(testCmd, cwd, 900_000);
+        const repoCfg = config.github.repos.find((r) => r.repo === repo);
+        const testTimeoutSec =
+          typeof item.payload.testTimeoutSeconds === "number"
+            ? item.payload.testTimeoutSeconds
+            : (repoCfg?.testTimeoutSeconds ?? 900);
+        const testRes = await execShell(testCmd, cwd, Math.max(60, testTimeoutSec) * 1000);
         details.testCommand = testCmd;
         details.testExitCode = testRes.exitCode;
         details.localVerifyPassed = testRes.exitCode === 0;

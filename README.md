@@ -29,7 +29,11 @@ bun run status                # 전체 현황판(state/latest-status.md)
 bun run doctor                # 전체 정밀 진단
 bun run runtime               # hc + Hide + Ovis 통합 제어 평면 JSON 스냅샷
 bun run mission list          # 헤드리스 3단계 미션 목록 (clients=0 지원)
-bun run gc --dry-run          # 만료된 autoloop 워크트리 안전 정리(미리보기)
+bun run gc --dry-run          # 만료된 autoloop 워크트리 안전 정리 + 디스크 요약
+bun run owner list            # [대표 결정] 대기 항목 조회 (approve/hold 원클릭)
+bun run digest                # 24시간 일일 운영 다이제스트 생성
+bun run deploy-plan --service second-brain-web  # Rollback-First 4단계 검증/배포 파이프라인
+bun run knowledge compact     # 누적 지식 카드 중복 압축
 bun run gap list              # 1안->2안 보완사항(IMPROVEMENTS.md)
 bun test                      # 전체 테스트 스위트 (tests/)
 ```

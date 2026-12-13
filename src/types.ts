@@ -29,18 +29,20 @@ export interface RepoConfig {
   localPath: string;
   testCommand: string;
   defaultBranch: string;
+  testTimeoutSeconds?: number;
 }
 
 export interface HealthTargetConfig {
   id: string;
-  kind: "systemd_unit" | "hc_core" | "ovis_pane";
+  kind: "systemd_unit" | "hc_core" | "ovis_pane" | "http_endpoint";
   unit?: string;
   paneId?: string;
   expectedCmd?: string;
   cwd?: string;
-  owner: "autoloop-owned" | "shared-runtime" | "legacy-bot";
+  owner: "autoloop-owned" | "shared-runtime" | "legacy-bot" | "product-service";
   autoRestart: boolean;
   httpUrl?: string;
+  acceptedHttpStatuses?: number[];
   unixSocket?: string;
   disableSentinel?: string;
 }
@@ -96,6 +98,7 @@ export interface AutoloopConfig {
     cwd: string;
     plannerBin: string;
     aiWorkerEnabled: boolean;
+    aiStepTimeoutSeconds?: number;
   };
   knowledge: {
     rawDir: string;

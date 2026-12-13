@@ -117,6 +117,29 @@ export class SystemdHealthAdapter {
       };
     }
 
+    if (target.kind === "http_endpoint") {
+      if (!target.httpUrl) {
+        return {
+          targetId: target.id,
+          healthy: false,
+          suppressed,
+          detail: "missing httpUrl in config",
+        };
+      }
+      const http = await this.runner.checkHttp(target.httpUrl);
+      const accepted =
+        http.ok ||
+        (http.status !== null &&
+          Array.isArray(target.acceptedHttpStatuses) &&
+          target.acceptedHttpStatuses.includes(http.status));
+      return {
+        targetId: target.id,
+        healthy: accepted,
+        suppressed,
+        detail: `${http.detail} (${target.httpUrl})`,
+      };
+    }
+
     if (target.kind === "ovis_pane") {
       if (!this.herdr || !target.paneId) {
         return {

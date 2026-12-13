@@ -2,9 +2,9 @@
 
 > **이 문서의 목적**: `/home/jm/autoloop` (`autoloop-bridge`)의 **모든 기능, 워크플로, 실제 동작 검증 상태, 현재 발견된 문제, 개발 우선순위**를 한눈에 파악하고 계속 업데이트하는 **살아있는 마스터 문서(Living Map)**입니다.
 >
-> - **최종 검증 시점**: `2026-12-13 14:30 KST`
-> - **기준 커밋**: `7a4e2bc+` (운영 위생·오탐 0건·Option 2 이관 명세 반영, `main`)
-> - **테스트 스위트**: `bun test ./tests/` → **38 pass / 0 fail** (9개 파일, 351 assertions, 실 `hc` 통합 테스트 포함)
+> - **최종 검증 시점**: `2026-12-13 19:45 KST`
+> - **기준 커밋**: `4919a7c+` (5대 제품 헬스 통합·운영 자동화 5종·개선 5종 완료, `main`)
+> - **테스트 스위트**: `bun test ./tests/` → **70 pass / 0 fail** (13개 파일, 597 assertions, 실 `hc` 통합 테스트 포함)
 > - **관련 문서**: [README.md](file:///home/jm/autoloop/README.md) · [DESIGN.md](file:///home/jm/autoloop/DESIGN.md) · [WORKFLOW.md](file:///home/jm/autoloop/WORKFLOW.md) · [IMPROVEMENTS.md](file:///home/jm/autoloop/IMPROVEMENTS.md) · [OPTION2_HANDOFF.md](file:///home/jm/autoloop/OPTION2_HANDOFF.md)
 
 ---
@@ -22,7 +22,7 @@
 | **Track 1: Goal DAG** | 자연어 목표 AI 분해 → 병렬/의존 실행 → 보고서 | ✅ | ✅ 정상 | 누적 완료 140건 / 보류 16건 / 실패 4건 |
 | **Track 2: GitHub 자율 개발** | 9개 레포 PR 수정·이슈 구현·초안 승격·자동 머지 | ✅ | ✅ 정상 | 누적 완료 150건 / 보류 27건(대표 결정 포함) / 대기 4건 / 실행 중 2건 |
 | **Track 3: Backlog & Slack** | `backlog/inbox/` 파일 + Slack 읽기·봇 지연 큐 | ✅ | ✅ 정상 | 누적 완료 53건, 읽기 전용 안전 경계 유지 |
-| **Track 4: Health & Ovis** | 14개 타깃 60초 헬스체크 + 제한 복구 | ✅ | ✅ 정상 | **13 healthy / 1 suppressed(`omonyang-slack-listen` masked) / 0 unhealthy** — 미사용 `ovis-dinobot-tui` 제거로 오탐 0건 달성 |
+| **Track 4: Health & Ovis** | 20개 타깃 60초 헬스체크 (5대 제품 HTTP 포함) + 제한 복구 | ✅ | ✅ 정상 | **19 healthy / 1 suppressed(`omonyang-slack-listen` masked) / 0 unhealthy** — 5대 제품 6개 HTTP 엔드포인트 통합 완료 |
 | **RAW → 지식화(FTS5)** | 실행 로그 아카이브 → `knowledge/*.md` 자동 증류 | ✅ | ✅ 정상 | 지식 카드 56건 누적, `log-turn` 인라인 기록 포함 (`hide memory`는 `GAP-011`로 비치명 스킵) |
 | **Gap 자동 추적기** | 운영 중 한계 자동 기록 → `IMPROVEMENTS.md` | ✅ | ✅ 정상 | 총 17건 추적 중 (`verified` 2 / `mitigated` 8 / `open` 7) |
 
@@ -95,7 +95,10 @@ flowchart TD
 | `doctor` | `hc`, `hub`, `Hide`, `Ovis`, 15개 헬스 프로브 전체 정밀 진단 | — |
 | `runtime` | `hc` + `Hide` + `Ovis` 3개 런타임을 단일 JSON 스키마로 통합 조회 (P2) | — |
 | `mission` | UI 렌더러(`clients=0`) 없이 동작하는 네이티브 헤드리스 3단계 미션(`implement→review→verify`) | `list` \| `create "<목표>" [--repo] [--criteria] [--sync]` |
-| `gc` | 만료된 autoloop 관리 워크트리 안전 정리 (수동/미커밋/활성 워크트리 자동 보호) | `--dry-run`, `--force`, `--min-age-hours` |
+| `gc` | 만료된 autoloop 관리 워크트리 안전 정리 + 로테이션·디스크 요약 | `--dry-run`, `--force`, `--with-retention`, `--min-age-hours` |
+| `owner` | `[대표 결정]` 대기 항목 조회 및 `owner-approved` / `hold` 원클릭 적용 | `list` \| `approve <repo#num> --scope "..."` \| `hold <repo#num>` (`--dry-run`) |
+| `digest` | 지난 24시간 운영 다이제스트 생성 (`state/reports/daily-YYYYMMDD.md`, 매일 자동 실행) | — |
+| `deploy-plan` | `WORKFLOW.md` 불변 4단계 Rollback-First 검증·반영 파이프라인 생성 | `--service <name>` `--repo <owner/repo>` `[--approved]` `[--sync]` |
 | `status` / `report` | `state/latest-status.md` & `.json` 갱신 후 출력 | — |
 | `ask "<목표>"` | 자연어 목표 AI 분해(DAG) → 실행 → 종합 보고서 생성 | `--repo`, `--cwd`, `--title`, `--sync`, `--no-ai` |
 | `cancel <id>` | 대기/실행 중인 Goal(하위 스텝 포함) 또는 WorkItem 취소 | `--reason` |
@@ -125,6 +128,10 @@ flowchart TD
 | | [src/sandbox.ts](file:///home/jm/autoloop/src/sandbox.ts) | 워커 단위 환경/훅 샌드박싱 (`HIDE_PANE_ID`/`CLAUDECODE`/`CODEX_THREAD_ID` 등 부모 훅 누수 차단) |
 | | [src/control-plane.ts](file:///home/jm/autoloop/src/control-plane.ts) | `hc` + `Hide` + `Ovis` 통합 세션·상태 제어 평면 스냅샷 (`bun run runtime`) |
 | | [src/mission.ts](file:///home/jm/autoloop/src/mission.ts) | `clients=0` 헤드리스 3단계 미션 엔진 (`implement → review → verify`, `bun run mission`) |
+| | [src/retention.ts](file:///home/jm/autoloop/src/retention.ts) | `daemon.log` 로테이션(5MB/3백업), 14일 경과 `state/raw/` gzip 압축, 디스크 요약 |
+| | [src/owner.ts](file:///home/jm/autoloop/src/owner.ts) | `[대표 결정]` 목록 조회 및 `owner-approved`/`hold` 라벨·코멘트 원클릭 적용 (`bun run owner`) |
+| | [src/digest.ts](file:///home/jm/autoloop/src/digest.ts) | 일일 KST 운영 다이제스트 자동 생성 (`state/reports/daily-YYYYMMDD.md`, `bun run digest`) |
+| | [src/deploy-pipeline.ts](file:///home/jm/autoloop/src/deploy-pipeline.ts) | Rollback-First 4단계(`snapshot→verify→apply/dry-run→post-verify`) 파이프라인 (`bun run deploy-plan`) |
 | | [src/config.ts](file:///home/jm/autoloop/src/config.ts) / [src/types.ts](file:///home/jm/autoloop/src/types.ts) | `config/autoloop.default.json` 로드 및 전체 타입 정의 |
 | **트랙** | [src/tracks/goal.ts](file:///home/jm/autoloop/src/tracks/goal.ts) | 자연어 목표 → 2~5개 DAG 스텝 분해(AI/폴백), 완료 시 종합 보고서(`state/reports/<id>.md`) 합성 |
 | | [src/tracks/github.ts](file:///home/jm/autoloop/src/tracks/github.ts) | 9개 레포 스캔, Owner 경계 분류, `pr_fix`/`pr_inspect`/`pr_promote`/`ci_fix`/`issue_implement` 큐잉, Fail-Closed 머지 판정 |
@@ -294,4 +301,5 @@ bun -e 'import { AutoloopStore } from "./src/store.ts"; const s = new AutoloopSt
 | `2026-12-11 20:43` | `da1c44e` | 최초 마스터 지도 작성. 전체 테스트 27/27 통과 확인. 라이브 검증으로 P0 3건(좀비 `work_runs` 2건 슬롯 누수, Ovis 패인 ID 드리프트 5,226회 실패, `omonyang-slack-listen` dead) 식별 |
 | `2026-12-11 20:51` | `da1c44e+` | P0-1(좀비 `hc` run 정리), P0-2(Ovis `cwd` 동적 패인 매칭 및 설정 갱신), P0-3(`masked` 유닛 `suppressed` 처리) 구현·회귀 테스트 추가(30/30 pass)·`autoloop-bridge.service` 재시작 후 라이브 검증 완료 (헬스 6 unhealthy → 1 unhealthy, 슬롯 누수 2건 해소) |
 | `2026-12-11 23:11` | `da1c44e++` | P1-1(Hide 스폰 `gapKey` 정규화 + 재시도), P1-2(`hc`/`hided` 단절 복원력 검증), P1-3(워크트리 자동 GC `src/worktree-gc.ts` + `bun run gc`), P2-1(통합 런타임 제어 평면 `src/control-plane.ts` + `bun run runtime`), P2-2(헤드리스 미션 엔진 `src/mission.ts` + `bun run mission`), P2-3(워커 환경/훅 샌드박스 `src/sandbox.ts`) 완료 및 36/36 테스트·데몬 재시작 검증 |
-| `2026-12-13 14:30` | `7a4e2bc+` | `ovis-dinobot-tui` 오탐 제거(0 unhealthy 달성), `status` `Recently Completed` `completed_at DESC` 정렬 수정, `.gitignore` & `IMPROVEMENTS.md` 타임스탬프 노이즈 억제, `github:blocked` 24건 감사, `wl_f399767a` GC 정리, 헤드리스 미션 실전 E2E 검증, [OPTION2_HANDOFF.md](file:///home/jm/autoloop/OPTION2_HANDOFF.md) 작성 (38/38 테스트 통과) |
+| `2026-12-13 14:30` | `1c1fac7` | `ovis-dinobot-tui` 오탐 제거(0 unhealthy 달성), `status` `Recently Completed` `completed_at DESC` 정렬 수정, `.gitignore` & `IMPROVEMENTS.md` 타임스탬프 노이즈 억제, `github:blocked` 24건 감사, `wl_f399767a` GC 정리, 헤드리스 미션 실전 E2E 검증, [OPTION2_HANDOFF.md](file:///home/jm/autoloop/OPTION2_HANDOFF.md) 작성 (38/38 테스트 통과) |
+| `2026-12-13 19:45` | `4919a7c+` | 개선 5종(5개 레포 `testCommand` 등록, `src/retention.ts` 로그·RAW 압축, Hide `waiting` 유예 90s 상향, `hc.ping` 1회 재시도, 레포/AI 타임아웃 설정화) + 자동화 5종(5대 제품 6개 HTTP 헬스 통합 → 20타깃 0 unhealthy, `bun run owner`, `bun run digest` 일일 자동 리포트, `bun run deploy-plan` Rollback-First 4단계, `bun run knowledge compact` 중복 114건 압축) 완료 (70/70 테스트 통과) |

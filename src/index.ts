@@ -8,12 +8,16 @@ import { SlackReadAdapter } from "./adapters/slack.ts";
 import { SystemdHealthAdapter } from "./adapters/systemd.ts";
 import { loadConfig } from "./config.ts";
 import { collectUnifiedRuntimeSnapshot } from "./control-plane.ts";
+import { createRollbackFirstDeployPipeline } from "./deploy-pipeline.ts";
+import { generateDailyDigest } from "./digest.ts";
 import { ensureHubSession, getHubStatus, syncTemplatesToHerdrCore } from "./hub.ts";
 import { seedInitialGaps, writeImprovementsFile } from "./improvements.ts";
-import { recordInlineHubTurn, writeKnowledgeFiles } from "./knowledge.ts";
+import { compactKnowledgeNotes, recordInlineHubTurn, writeKnowledgeFiles } from "./knowledge.ts";
 import { createHeadlessMission, listHeadlessMissions } from "./mission.ts";
 import { AutoloopOrchestrator } from "./orchestrator.ts";
+import { applyOwnerDecision, listOwnerDecisions } from "./owner.ts";
 import { writeStatusReport } from "./report.ts";
+import { getStateDiskSummary, runStateRetention } from "./retention.ts";
 import { AutoloopStore } from "./store.ts";
 import { submitNaturalGoal } from "./tracks/goal.ts";
 import { pruneStaleWorktrees } from "./worktree-gc.ts";
@@ -365,6 +369,11 @@ function cmdKnowledge(argv: string[]): number {
       console.log(JSON.stringify({ ok: true, count: ctx.store.listKnowledgeNotes(500).length }));
       return 0;
     }
+    if (sub === "compact") {
+      const res = compactKnowledgeNotes(ctx.config, ctx.store);
+      console.log(JSON.stringify({ ok: true, ...res }, null, 2));
+      return 0;
+    }
     console.log(JSON.stringify(ctx.store.listKnowledgeNotes(50), null, 2));
     return 0;
   } finally {
@@ -531,12 +540,98 @@ async function cmdGc(argv: string[]): Promise<number> {
   try {
     const dryRun = argv.includes("--dry-run");
     const force = argv.includes("--force");
+    const withRetention = argv.includes("--with-retention");
     const minAgeHoursRaw = getFlagValue(argv, "--min-age-hours");
     const minAgeMs =
       minAgeHoursRaw !== undefined ? Math.max(0, Number(minAgeHoursRaw) * 3600_000) : force ? 0 : 3600_000;
     const res = await pruneStaleWorktrees(ctx.config, ctx.store, { dryRun, force, minAgeMs });
-    console.log(JSON.stringify({ dryRun, force, ...res }, null, 2));
+    const retention = withRetention ? runStateRetention(ctx.config, { dryRun }) : null;
+    const disk = getStateDiskSummary(ctx.config.stateDir).slice(0, 8);
+    console.log(JSON.stringify({ dryRun, force, ...res, retention, disk }, null, 2));
     return res.errors.length === 0 ? 0 : 1;
+  } finally {
+    ctx.store.close();
+  }
+}
+
+async function cmdOwner(argv: string[]): Promise<number> {
+  const ctx = buildContext();
+  try {
+    const sub = argv[0] ?? "list";
+    if (sub === "list") {
+      console.log(JSON.stringify(listOwnerDecisions(ctx.store), null, 2));
+      return 0;
+    }
+    if (sub === "approve" || sub === "hold") {
+      const target = argv[1];
+      if (!target) {
+        console.error(
+          sub === "approve"
+            ? 'Usage: owner approve <repo#num> --scope "<approved scope>" [--dry-run]'
+            : 'Usage: owner hold <repo#num> [--reason "<reason>"] [--dry-run]',
+        );
+        return 1;
+      }
+      const res = await applyOwnerDecision(ctx.config, ctx.store, {
+        action: sub,
+        target,
+        scope: getFlagValue(argv.slice(2), "--scope"),
+        reason: getFlagValue(argv.slice(2), "--reason"),
+        dryRun: argv.includes("--dry-run"),
+      });
+      console.log(JSON.stringify(res, null, 2));
+      return res.ok ? 0 : 1;
+    }
+    console.error("Usage: owner list | approve <repo#num> --scope \"...\" [--dry-run] | hold <repo#num> [--reason \"...\"] [--dry-run]");
+    return 1;
+  } finally {
+    ctx.store.close();
+  }
+}
+
+function cmdDigest(): number {
+  const ctx = buildContext();
+  try {
+    const res = generateDailyDigest(ctx.config, ctx.store);
+    console.log(JSON.stringify(res, null, 2));
+    return 0;
+  } finally {
+    ctx.store.close();
+  }
+}
+
+async function cmdDeployPlan(argv: string[]): Promise<number> {
+  const ctx = buildContext();
+  try {
+    const service = getFlagValue(argv, "--service") ?? "";
+    const repo = getFlagValue(argv, "--repo") ?? null;
+    const cwd = getFlagValue(argv, "--cwd") ?? null;
+    const approved = argv.includes("--approved");
+    const syncWait = argv.includes("--sync");
+    if (!service) {
+      console.error("Usage: deploy-plan --service <name> [--repo <owner/repo>] [--cwd <dir>] [--approved] [--sync]");
+      return 1;
+    }
+    const created = createRollbackFirstDeployPipeline(ctx.config, ctx.store, {
+      service,
+      repo,
+      cwd,
+      approved,
+    });
+    if (syncWait) {
+      const deadline = Date.now() + 300_000;
+      while (Date.now() < deadline) {
+        await ctx.orchestrator.driveGoalTick();
+        const cur = ctx.store.getWorkItem(created.parent.id);
+        if (cur && ["completed", "failed", "blocked", "cancelled"].includes(cur.state)) {
+          console.log(JSON.stringify({ deployId: created.deployId, parent: cur, stages: ctx.store.listChildren(created.parent.id) }, null, 2));
+          return cur.state === "completed" ? 0 : 1;
+        }
+        await new Promise((r) => setTimeout(r, 1500));
+      }
+    }
+    console.log(JSON.stringify(created, null, 2));
+    return 0;
   } finally {
     ctx.store.close();
   }
@@ -613,6 +708,12 @@ async function main(): Promise<number> {
       return cmdRuntime();
     case "gc":
       return cmdGc(rest);
+    case "owner":
+      return cmdOwner(rest);
+    case "digest":
+      return cmdDigest();
+    case "deploy-plan":
+      return cmdDeployPlan(rest);
     case "mission":
       return cmdMission(rest);
     case "setup-hide":
@@ -650,6 +751,9 @@ async function main(): Promise<number> {
           "  runtime                      Unified control-plane snapshot across hc, Hide, and Ovis",
           "  mission list|create \"<g>\"    Run native headless 3-stage mission (implement/review/verify) at clients=0",
           "  gc [--dry-run] [--force]     Prune stale autoloop-managed worktrees safely",
+          "  owner list|approve|hold      List or apply owner-approved/hold decisions to GitHub items",
+          "  digest                       Generate 24h daily operations digest (state/reports/daily-*.md)",
+          "  deploy-plan --service <s>    Create Rollback-First 4-stage deploy/verify pipeline",
           "  ask \"<goal>\" [--sync]        Decompose natural-language goal, execute, synthesize report & knowledge",
           "  cancel <id> [--reason <r>]   Cancel a queued/running goal or work item cleanly",
           "  hub status|ensure|read|send  Manage persistent autoloop-hub entry point in Doriterm (hc)",

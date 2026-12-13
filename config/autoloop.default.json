@@ -66,7 +66,8 @@
     "template": "autoloop-hub",
     "cwd": "/home/jm/autoloop",
     "plannerBin": "/home/jm/.local/bin/omo",
-    "aiWorkerEnabled": true
+    "aiWorkerEnabled": true,
+    "aiStepTimeoutSeconds": 360
   },
   "knowledge": {
     "rawDir": "/home/jm/autoloop/state/raw",
@@ -105,38 +106,44 @@
       {
         "repo": "whelp99-code/dori",
         "localPath": "/home/jm/.dori",
-        "testCommand": "",
-        "defaultBranch": "main"
+        "testCommand": "bun run verify",
+        "defaultBranch": "main",
+        "testTimeoutSeconds": 300
       },
       {
         "repo": "whelp99-code/ai-crm-project-manager",
         "localPath": "/home/jm/orca/projects/AI-CRM+PM",
-        "testCommand": "",
-        "defaultBranch": "master"
+        "testCommand": "pnpm run check",
+        "defaultBranch": "master",
+        "testTimeoutSeconds": 600
       },
       {
         "repo": "whelp99-code/mail-intelligence",
         "localPath": "/home/jm/orca/projects/mail-intelligence",
-        "testCommand": "",
-        "defaultBranch": "main"
+        "testCommand": "npm run check && npm test",
+        "defaultBranch": "main",
+        "testTimeoutSeconds": 600
       },
       {
         "repo": "whelp99-code/price-ai-tax",
         "localPath": "/home/jm/orca/projects/price",
-        "testCommand": "",
-        "defaultBranch": "main"
+        "testCommand": "uv run --with-requirements requirements-test.txt pytest -q",
+        "defaultBranch": "main",
+        "testTimeoutSeconds": 600
       },
       {
         "repo": "whelp99-code/Orca-JARVIS",
         "localPath": "/home/jm/orca/projects/Orca-JARVIS",
         "testCommand": "npm run runtime:check && npm run lint && npm run typecheck",
-        "defaultBranch": "main"
+        "defaultBranch": "main",
+        "testTimeoutSeconds": 900
       },
       {
         "repo": "whelp99-code/gajae-code",
         "localPath": "/home/jm/projects/gajae-code-runtime-repair",
-        "testCommand": "",
-        "defaultBranch": "main"
+        "testCommand": "bun run test:release",
+        "defaultBranch": "main",
+        "testTimeoutSeconds": 600
       },
       {
         "repo": "whelp99-code/tether-macos",
@@ -310,6 +317,49 @@
         "expectedCmd": "superagent",
         "cwd": "/home/jm/superagent-work",
         "owner": "legacy-bot",
+        "autoRestart": false
+      },
+      {
+        "id": "product-jarvis",
+        "kind": "http_endpoint",
+        "httpUrl": "http://127.0.0.1:4173/health",
+        "owner": "product-service",
+        "autoRestart": false
+      },
+      {
+        "id": "product-second-brain",
+        "kind": "http_endpoint",
+        "httpUrl": "http://127.0.0.1:8765/ready",
+        "owner": "product-service",
+        "autoRestart": false
+      },
+      {
+        "id": "product-mail-intelligence",
+        "kind": "http_endpoint",
+        "httpUrl": "http://127.0.0.1:3010/health",
+        "acceptedHttpStatuses": [200, 401],
+        "owner": "product-service",
+        "autoRestart": false
+      },
+      {
+        "id": "product-ai-crm-api",
+        "kind": "http_endpoint",
+        "httpUrl": "http://127.0.0.1:4312/health",
+        "owner": "product-service",
+        "autoRestart": false
+      },
+      {
+        "id": "product-ai-crm-web",
+        "kind": "http_endpoint",
+        "httpUrl": "http://127.0.0.1:4313/",
+        "owner": "product-service",
+        "autoRestart": false
+      },
+      {
+        "id": "product-price-api",
+        "kind": "http_endpoint",
+        "httpUrl": "http://127.0.0.1:4382/health",
+        "owner": "product-service",
         "autoRestart": false
       }
     ]

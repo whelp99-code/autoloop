@@ -6,6 +6,7 @@ import type { HerdrBridgeAdapter } from "./adapters/herdr.ts";
 import type { HideAdapter } from "./adapters/hide.ts";
 import type { SlackReadAdapter } from "./adapters/slack.ts";
 import type { SystemdHealthAdapter } from "./adapters/systemd.ts";
+import { maybeWriteDailyDigest } from "./digest.ts";
 import { ensureHubSession } from "./hub.ts";
 import { repoNodeBinDir } from "./node-runtime.ts";
 import {
@@ -14,9 +15,10 @@ import {
   seedInitialGaps,
   writeImprovementsFile,
 } from "./improvements.ts";
-import { pruneStaleWorktrees } from "./worktree-gc.ts";
 import { appendRawRecord, distillKnowledgeFromItem, maybeSyncKnowledgeToHideMemory } from "./knowledge.ts";
 import { writeStatusReport } from "./report.ts";
+import { runStateRetention } from "./retention.ts";
+import { pruneStaleWorktrees } from "./worktree-gc.ts";
 import type { AutoloopStore } from "./store.ts";
 import { runBacklogScan } from "./tracks/backlog.ts";
 import { evaluatePrAutoMergeEligibility, findRepoConfig, runGitHubScan } from "./tracks/github.ts";
@@ -781,11 +783,12 @@ export class AutoloopOrchestrator {
             settledStopped ||
             hardTimeout;
         } else {
+          const elapsedMs = now - run.startedAt;
           isTerminal =
             shown.lifecycle === "ended" ||
             shown.lifecycle === "closed" ||
-            (shown.activity === "stopped" && now - run.startedAt >= 12_000) ||
-            Boolean(shown.waitingCause && now - run.startedAt >= 12_000);
+            (shown.activity === "stopped" && elapsedMs >= 20_000) ||
+            Boolean(shown.waitingCause && elapsedMs >= 90_000);
         }
         if (!isTerminal) {
           continue;
@@ -1314,13 +1317,24 @@ export class AutoloopOrchestrator {
     await new Promise((r) => setTimeout(r, 250));
     const recAfter = await this.reconcileActiveRuns(Date.now(), hideSnapshot.accessState === "connected_act");
 
-    // 7. Periodic stale worktree GC (at most once per hour) + IMPROVEMENTS.md & status sync
+    // 7. Periodic stale worktree GC (1h), state retention (6h), daily KST digest, IMPROVEMENTS.md & status sync
     const lastGc = this.deps.store.getCursor<{ at: number }>("gc:last_worktree_prune");
     if (!lastGc || startedAt - lastGc.at >= 3600_000) {
       const gcRes = await pruneStaleWorktrees(this.deps.config, this.deps.store, { now: startedAt });
       this.deps.store.setCursor("gc:last_worktree_prune", { at: startedAt, removed: gcRes.removed.length }, startedAt);
     }
 
+    const lastRetention = this.deps.store.getCursor<{ at: number }>("retention:last_run");
+    if (!lastRetention || startedAt - lastRetention.at >= 6 * 3600_000) {
+      const retRes = runStateRetention(this.deps.config, { now: startedAt });
+      this.deps.store.setCursor(
+        "retention:last_run",
+        { at: startedAt, logRotated: retRes.logRotated, rawCompressed: retRes.rawCompressed },
+        startedAt,
+      );
+    }
+
+    maybeWriteDailyDigest(this.deps.config, this.deps.store, startedAt);
     writeImprovementsFile(this.deps.store, this.deps.config.workspaceRoot);
 
     const finishedAt = Date.now();
