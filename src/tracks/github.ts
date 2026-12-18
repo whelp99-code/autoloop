@@ -185,10 +185,13 @@ function settleOwnerDecision(store: AutoloopStore, dedupeKey: string, outcome: "
   );
 }
 
-/** Close `[대표 결정]` records of a repo whose PR or issue is no longer open. */
-function settleClosedOwnerDecisions(store: AutoloopStore, repo: string, prefix: "pr#" | "issue#", openNumbers: Set<number>, now: number): void {
+/**
+ * Close blocked records of a repo whose PR or issue is no longer open: `[대표 결정]` records and work
+ * (such as an implementation) blocked on an owner decision. Nothing is left to decide on a closed target.
+ */
+function settleClosedTargets(store: AutoloopStore, repo: string, prefix: "pr#" | "issue#", openNumbers: Set<number>, now: number): void {
   for (const item of store.listWorkItems({ track: "github", state: "blocked", limit: 1000 })) {
-    if (item.kind !== "owner_decision" || item.repo !== repo || !item.targetRef?.startsWith(prefix)) continue;
+    if (item.repo !== repo || !item.targetRef?.startsWith(prefix)) continue;
     if (openNumbers.has(Number(item.targetRef.slice(prefix.length)))) continue;
     store.finishWorkItem(item.id, "cancelled", { summary: `${prefix === "pr#" ? "PR" : "Issue"} is no longer open` }, now);
   }
@@ -391,7 +394,7 @@ export async function runGitHubScan(
     } else {
       prsRead += prRes.items.length;
       if (prRes.items.length < 20) {
-        settleClosedOwnerDecisions(store, repoCfg.repo, "pr#", new Set(prRes.items.map((pr) => pr.number)), now);
+        settleClosedTargets(store, repoCfg.repo, "pr#", new Set(prRes.items.map((pr) => pr.number)), now);
       }
       for (const pr of prRes.items) {
         if (enqueued >= cap) break;
@@ -695,7 +698,7 @@ export async function runGitHubScan(
     } else {
       issuesRead += issuesRes.items.length;
       if (issuesRes.items.length < 100) {
-        settleClosedOwnerDecisions(store, repoCfg.repo, "issue#", new Set(issuesRes.items.map((issue) => issue.number)), now);
+        settleClosedTargets(store, repoCfg.repo, "issue#", new Set(issuesRes.items.map((issue) => issue.number)), now);
       }
       const openPrBranches = prRes.ok ? new Set(prRes.items.map((pr) => pr.headRefName)) : null;
       for (const issue of issuesRes.items) {

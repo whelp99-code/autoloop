@@ -45,6 +45,27 @@ test("disabled Issues preserves decisions and is distinct from an empty list or 
   }
 });
 
+test("an implementation blocked for an owner decision is settled once its issue closes", async () => {
+  const cfg = loadConfig();
+  const repo = "acme/demo";
+  cfg.github.repos = [{ repo, localPath: "", defaultBranch: "main", testCommand: "" }];
+  const store = new AutoloopStore(":memory:");
+  const gh = new GhAdapter(cfg, { async exec() { return { exitCode: 0, stdout: "[]", stderr: "" }; } });
+  const blocked = store.enqueueWorkItem(
+    { dedupeKey: "gh:issue:acme/demo#79", track: "github", kind: "issue_implement", source: "github", repo, targetRef: "issue#79", title: "Implement #79", description: "https://github.com/acme/demo/issues/79", initialState: "blocked" },
+    1000,
+  ).item;
+  store.finishWorkItem(blocked.id, "blocked", { summary: "Hide Conductor blocked (owner decision: production deploy)" }, 1000);
+  const item = () => store.listWorkItems({ track: "github" }).find((row) => row.id === blocked.id);
+  try {
+    await runGitHubScan(cfg, store, gh, 2000, true);
+    expect(item()?.state).toBe("cancelled");
+    expect(item()?.resultSummary).toBe("Issue is no longer open");
+  } finally {
+    store.close();
+  }
+});
+
 function fileDiff(name: string, bytes: number): string {
   return `diff --git a/${name} b/${name}\n${"+".repeat(bytes)}\n`;
 }
