@@ -759,7 +759,8 @@ export async function runGitHubScan(
           if (oneShotRejudge) {
             if (previousFingerprint) store.setCursor(evidenceKey, { fingerprint: "", clearedAt: now }, now);
           }
-          const inspectBase = `gh:pr_inspect:${repoCfg.repo}#${pr.number}:${pr.headRefOid.slice(0, 12)}:${(readiness?.mergeStateStatus ?? "unknown").toLowerCase()}${approvedSuffix}`;
+          // An inspect finished under a hold says nothing about the PR once the hold is gone, so it gets its own key.
+          const inspectBase = `gh:pr_inspect:${repoCfg.repo}#${pr.number}:${pr.headRefOid.slice(0, 12)}:${(readiness?.mergeStateStatus ?? "unknown").toLowerCase()}${holdReason ? "-held" : ""}${approvedSuffix}`;
           const liftCycle = rejudge?.cycle ?? 1;
           const priorInspect = oneShotRejudge ? store.findByDedupeKey(inspectBase) : null;
           const storedKey = rejudge?.inspectKey;

@@ -321,6 +321,14 @@ describe("integration-session owner hold", () => {
       expect(store.getWorkItem(queuedBeforeMarker.id)?.state).toBe("blocked");
       expect(store.getWorkItem(items.find((item) => item.targetRef === "pr#102")!.id)?.state).toBe("queued");
 
+      const heldInspect = items.find((item) => item.targetRef === "pr#110")!;
+      store.finishWorkItem(heldInspect.id, "completed", { summary: "Auto-merge held (blocked_integration_session_owner)" }, 1_700_000_000_055);
+      gh.byNumber.set(110, { ...markedClean, body: "" });
+      await runGitHubScan(cfg, store, gh, 1_700_000_000_060, true);
+      const released = store.listWorkItems({ track: "github", limit: 50 }).filter((item) => item.targetRef === "pr#110" && item.state === "queued");
+      expect(released.map((item) => item.kind)).toEqual(["pr_inspect"]);
+      store.finishWorkItem(released[0]!.id, "completed", { summary: "inspected" }, 1_700_000_000_061);
+
       gh.omitBody.delete(101);
       const stale = store.enqueueWorkItem(
         {
