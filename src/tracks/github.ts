@@ -944,19 +944,20 @@ export async function runGitHubScan(
         const titledPrs = explicitPrNumbers(issue.title);
         if (titledPrs.length > 0) {
           let mergedRef: { number: number; url: string; headRefName: string } | null = null;
-          let blockImplement = false;
+          let everySettled = true;
           for (const prNumber of titledPrs) {
             const viewed = await gh.viewPullRequest(repoCfg.repo, prNumber);
             if (viewed.status === "merged") {
               mergedRef = viewed;
               continue;
             }
-            blockImplement = true;
+            if (viewed.status === "closed") continue;
+            everySettled = false;
             if (viewed.status === "unknown") {
               errors.push(`${repoCfg.repo} title PR #${prNumber} lookup failed for issue #${issue.number}`);
             }
           }
-          if (mergedRef) {
+          if (everySettled && mergedRef) {
             recordIssueRevalidation(
               store,
               {
@@ -971,7 +972,7 @@ export async function runGitHubScan(
               now,
             );
           }
-          if (mergedRef || blockImplement) continue;
+          continue;
         }
         const merged = await gh.findMergedPrForBranch(repoCfg.repo, branchName);
         if (merged.status === "unknown") {

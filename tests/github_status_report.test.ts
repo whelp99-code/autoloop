@@ -829,4 +829,64 @@ describe("github status report", () => {
     }
   });
 
+  test("does not record a merged revalidation while another titled PR is still open", async () => {
+    const { store } = openFixture();
+    const repoDir = mkdtempSync(join(tmpdir(), "al-gh-title-mixed-"));
+    dirs.push(repoDir);
+    const cfg = loadConfig();
+    cfg.github.autoImplementIssues = true;
+    cfg.github.promoteSafeDrafts = false;
+    cfg.github.maxNewTasksPerScan = 10;
+    cfg.github.repos = [{ repo: "acme/demo", localPath: repoDir, defaultBranch: "main", testCommand: "bun test" }];
+    const gh = new GhAdapter(cfg, {
+      async exec(args) {
+        if (args[0] === "pr" && args[1] === "view") {
+          const number = Number(args[2]);
+          const rows: Record<number, { state: string; headRefName: string }> = {
+            10: { state: "MERGED", headRefName: "fix/ten" },
+            11: { state: "OPEN", headRefName: "fix/eleven" },
+            12: { state: "CLOSED", headRefName: "fix/twelve" },
+            13: { state: "MERGED", headRefName: "fix/thirteen" },
+          };
+          const row = rows[number];
+          if (!row) return { exitCode: 1, stderr: "lookup failed", stdout: "" };
+          return {
+            exitCode: 0,
+            stderr: "",
+            stdout: JSON.stringify({
+              number,
+              state: row.state,
+              url: `https://github.com/acme/demo/pull/${number}`,
+              headRefName: row.headRefName,
+            }),
+          };
+        }
+        if (args[0] === "pr" && args[1] === "list") return { exitCode: 0, stderr: "", stdout: "[]" };
+        if (args[0] === "issue" && args[1] === "list") {
+          return {
+            exitCode: 0,
+            stderr: "",
+            stdout: JSON.stringify([
+              { number: 40, title: "PR #10 and PR #11", url: "https://github.com/acme/demo/issues/40", updatedAt: "2026-12-19T00:00:00Z", labels: [] },
+              { number: 41, title: "PR #13 and PR #12", url: "https://github.com/acme/demo/issues/41", updatedAt: "2026-12-19T00:00:00Z", labels: [] },
+            ]),
+          };
+        }
+        if (args[0] === "api" || args[0] === "run") return { exitCode: 0, stderr: "", stdout: "[]" };
+        return { exitCode: 1, stderr: "unexpected", stdout: "" };
+      },
+    });
+    try {
+      await runGitHubScan(cfg, store, gh, 12_000, true);
+      const items = store.listWorkItems({ track: "github", limit: 20 });
+      expect(items.filter((item) => item.targetRef === "issue#40")).toEqual([]);
+      const issue41 = items.filter((item) => item.targetRef === "issue#41");
+      expect(issue41.map((item) => [item.kind, item.state])).toEqual([["issue_revalidate", "blocked"]]);
+      expect(issue41[0]?.payload).toEqual(expect.objectContaining({ mergedPrNumber: 13, revalidationOnly: true }));
+      expect(items.some((item) => item.kind === "issue_implement")).toBe(false);
+    } finally {
+      store.close();
+    }
+  });
+
 });
