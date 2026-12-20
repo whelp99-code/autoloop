@@ -779,4 +779,54 @@ describe("github status report", () => {
     }
   });
 
+  test("records an owner decision for a non-actionable issue and does not implement it", async () => {
+    const { store } = openFixture();
+    const repoDir = mkdtempSync(join(tmpdir(), "al-gh-owner-label-"));
+    dirs.push(repoDir);
+    const cfg = loadConfig();
+    cfg.github.autoImplementIssues = true;
+    cfg.github.promoteSafeDrafts = false;
+    cfg.github.maxNewTasksPerScan = 10;
+    cfg.github.repos = [{ repo: "acme/demo", localPath: repoDir, defaultBranch: "main", testCommand: "bun test" }];
+    const gh = new GhAdapter(cfg, {
+      async exec(args) {
+        if (args[0] === "pr" && args[1] === "list") return { exitCode: 0, stderr: "", stdout: "[]" };
+        if (args[0] === "issue" && args[1] === "list") {
+          return {
+            exitCode: 0,
+            stderr: "",
+            stdout: JSON.stringify([
+              {
+                number: 31,
+                title: "Send the invoice",
+                url: "https://github.com/acme/demo/issues/31",
+                updatedAt: "2026-12-19T00:00:00Z",
+                labels: [{ name: "needs-owner" }, { name: "status:in-progress" }],
+              },
+              {
+                number: 32,
+                title: "Needs implementation",
+                url: "https://github.com/acme/demo/issues/32",
+                updatedAt: "2026-12-19T00:00:00Z",
+                labels: [],
+              },
+            ]),
+          };
+        }
+        if (args[0] === "api" || args[0] === "run") return { exitCode: 0, stderr: "", stdout: "[]" };
+        return { exitCode: 1, stderr: "unexpected", stdout: "" };
+      },
+    });
+    try {
+      await runGitHubScan(cfg, store, gh, 11_000, true);
+      const items = store.listWorkItems({ track: "github", limit: 20 });
+      const issue31 = items.filter((item) => item.targetRef === "issue#31");
+      expect(issue31.map((item) => [item.kind, item.state])).toEqual([["owner_decision", "blocked"]]);
+      expect(items.some((item) => item.kind === "issue_implement" && item.targetRef === "issue#31")).toBe(false);
+      expect(items.filter((item) => item.targetRef === "issue#32").map((item) => item.kind)).toEqual(["issue_implement"]);
+    } finally {
+      store.close();
+    }
+  });
+
 });

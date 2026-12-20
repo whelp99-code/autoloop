@@ -898,9 +898,6 @@ export async function runGitHubScan(
           settleOwnerDecision(store, issueOwnerKey, "hold", now);
           continue;
         }
-        if (isNonActionableIssueLabel(labels)) {
-          continue;
-        }
         const issueApproved = labels.includes(OWNER_APPROVED_LABEL);
         if (issueApproved) {
           settleOwnerDecision(store, issueOwnerKey, "approved", now);
@@ -920,6 +917,9 @@ export async function runGitHubScan(
             },
             now,
           );
+          continue;
+        }
+        if (isNonActionableIssueLabel(labels)) {
           continue;
         }
         const branchName = issueBranchName(issue.number);
