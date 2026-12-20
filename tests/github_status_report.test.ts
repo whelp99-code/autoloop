@@ -1001,4 +1001,101 @@ describe("github status report", () => {
     }
   });
 
+  test("inspects a changed merge state once after a block clears", async () => {
+    const { store } = openFixture();
+    const repoDir = mkdtempSync(join(tmpdir(), "al-gh-merge-state-"));
+    dirs.push(repoDir);
+    const cfg = loadConfig();
+    cfg.github.autoImplementIssues = false;
+    cfg.github.promoteSafeDrafts = false;
+    cfg.github.hideMissionForPrFix = false;
+    cfg.github.failedRetryCooldownHours = 6;
+    cfg.github.maxNewTasksPerScan = 10;
+    cfg.github.repos = [{ repo: "acme/demo", localPath: repoDir, defaultBranch: "main", testCommand: "bun test" }];
+    const head = "abc123abc123abc123abc123abc123abc123abc1";
+    let failing = true;
+    let mergeState = "BLOCKED";
+    const gh = new GhAdapter(cfg, {
+      async exec(args) {
+        if (args[0] === "pr" && args[1] === "list" && !args.includes("merged")) {
+          return {
+            exitCode: 0,
+            stderr: "",
+            stdout: JSON.stringify([{
+              number: 7,
+              title: "Fix parser",
+              url: "https://github.com/acme/demo/pull/7",
+              isDraft: false,
+              headRefName: "fix/parser",
+              headRefOid: head,
+              baseRefName: "main",
+              mergeable: "MERGEABLE",
+              reviewDecision: "",
+              updatedAt: "2026-12-19T00:00:00Z",
+              labels: [],
+              body: "",
+              statusCheckRollup: failing ? [{ name: "ci", conclusion: "FAILURE" }] : [],
+            }]),
+          };
+        }
+        if (args[0] === "issue" && args[1] === "list") return { exitCode: 0, stderr: "", stdout: "[]" };
+        if (args[0] === "api" && args[1] === "graphql") {
+          return {
+            exitCode: 0,
+            stderr: "",
+            stdout: JSON.stringify({
+              data: {
+                repository: {
+                  mergeCommitAllowed: true,
+                  squashMergeAllowed: true,
+                  rebaseMergeAllowed: false,
+                  pullRequest: {
+                    number: 7,
+                    title: "Fix parser",
+                    body: "",
+                    url: "https://github.com/acme/demo/pull/7",
+                    state: "OPEN",
+                    isDraft: false,
+                    baseRefName: "main",
+                    headRefName: "fix/parser",
+                    headRefOid: head,
+                    mergeable: "MERGEABLE",
+                    mergeStateStatus: mergeState,
+                    reviewDecision: null,
+                    reviewThreads: { nodes: [], pageInfo: { hasNextPage: false } },
+                    comments: { nodes: [], pageInfo: { hasPreviousPage: false } },
+                    commits: { nodes: [{ commit: { oid: head, statusCheckRollup: null } }] },
+                  },
+                },
+              },
+            }),
+          };
+        }
+        if (args[0] === "api" || args[0] === "run" || (args[0] === "pr" && args.includes("merged"))) {
+          return { exitCode: 0, stderr: "", stdout: "[]" };
+        }
+        return { exitCode: 1, stderr: "unexpected", stdout: "" };
+      },
+    });
+    const inspects = () => store.listWorkItems({ track: "github", limit: 20 }).filter((item) => item.kind === "pr_inspect");
+    try {
+      const t0 = 4_000_000;
+      expect((await runGitHubScan(cfg, store, gh, t0, true)).enqueued).toBe(1);
+      const fix = store.listWorkItems({ track: "github", limit: 10 }).find((item) => item.kind === "pr_fix");
+      if (!fix) throw new Error("missing pr_fix");
+      store.finishWorkItem(fix.id, "completed", { summary: "fixed" }, t0 + 1);
+      failing = false;
+      expect((await runGitHubScan(cfg, store, gh, t0 + 3_600_000, true)).enqueued).toBe(1);
+      expect(inspects()).toHaveLength(1);
+      store.finishWorkItem(inspects()[0]!.id, "completed", { summary: "blocked state inspected" }, t0 + 3_600_000 + 1);
+      mergeState = "CLEAN";
+      expect((await runGitHubScan(cfg, store, gh, t0 + 2 * 3_600_000, true)).enqueued).toBe(1);
+      expect(inspects()).toHaveLength(2);
+      expect((await runGitHubScan(cfg, store, gh, t0 + 3 * 3_600_000, true)).enqueued).toBe(0);
+      expect(inspects()).toHaveLength(2);
+    } finally {
+      store.close();
+    }
+  });
+
 });

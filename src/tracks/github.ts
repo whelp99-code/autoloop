@@ -735,13 +735,16 @@ export async function runGitHubScan(
           const inspectBase = `gh:pr_inspect:${repoCfg.repo}#${pr.number}:${pr.headRefOid.slice(0, 12)}:${(readiness?.mergeStateStatus ?? "unknown").toLowerCase()}${approvedSuffix}`;
           const liftCycle = rejudge?.cycle ?? 1;
           const priorInspect = oneShotRejudge ? store.findByDedupeKey(inspectBase) : null;
-          const inspectKey = rejudge?.inspectKey
-            ?? (priorInspect?.state === "completed" ? `${inspectBase}:cycle${liftCycle}` : inspectBase);
+          const storedKey = rejudge?.inspectKey;
+          const storedMatches = typeof storedKey === "string" && (storedKey === inspectBase || storedKey.startsWith(`${inspectBase}:`));
+          const inspectKey = storedMatches
+            ? storedKey
+            : (priorInspect?.state === "completed" ? `${inspectBase}:cycle${liftCycle}` : inspectBase);
           if (oneShotRejudge) {
             store.setCursor(rejudgeKey, { done: rejudge?.done === true, at: now, cycle: liftCycle, inspectKey }, now);
           }
           const original = store.findByDedupeKey(inspectKey);
-          if (oneShotRejudge && rejudge?.done === true && (!original || original.state !== "failed")) {
+          if (oneShotRejudge && storedMatches && rejudge?.done === true && (!original || original.state !== "failed")) {
             continue;
           }
           const dedupeKey = retryableDedupeKey(store, inspectKey, now, retryCooldownMs);
