@@ -25,10 +25,13 @@ import type { AutoloopStore } from "./store.ts";
 import { runBacklogScan } from "./tracks/backlog.ts";
 import {
   evaluatePrAutoMergeEligibility,
+  explicitPrNumbers,
   findRepoConfig,
   HELD_PREFIX,
   INTEGRATION_SESSION_OWNER_HOLD,
   isDeferredIssue,
+  isNonActionableIssueLabel,
+  issueBranchName,
   ownerBoundaryCategory,
   prFixStartHold,
   probeGitHubChanges,
@@ -281,7 +284,7 @@ export class AutoloopOrchestrator {
     return true;
   }
 
-  /** Re-read the issue immediately before Hide. Closed, held, or owner-boundary issues do not start. A failed lookup stays failed and is not dispatched again this tick. */
+  /** Re-read the issue immediately before Hide. Closed, held, blocked, owner-boundary or already merged issues do not start. A failed lookup stays failed and is not dispatched again this tick. */
   private async refuseIssueImplementBeforeStart(item: WorkItem, now: number): Promise<boolean> {
     const issueNum = typeof item.payload.issueNumber === "number" ? item.payload.issueNumber : null;
     if (!item.repo || issueNum == null) {
@@ -318,6 +321,22 @@ export class AutoloopOrchestrator {
     if (boundary) {
       this.deps.store.finishWorkItem(item.id, "blocked", { summary: `issue_implement refused: owner_boundary:${boundary}` }, now);
       this.deps.store.audit("issue.implement_refused", item.id, { repo: item.repo, issueNumber: issueNum, reason: boundary }, now);
+      return true;
+    }
+    if (isNonActionableIssueLabel(labels) || explicitPrNumbers(viewed.title).length > 0) {
+      this.deps.store.finishWorkItem(item.id, "blocked", { summary: `${HELD_PREFIX}issue_implement refused: not_actionable` }, now);
+      this.deps.store.audit("issue.implement_refused", item.id, { repo: item.repo, issueNumber: issueNum, reason: "not_actionable" }, now);
+      return true;
+    }
+    const merged = await this.deps.gh.findMergedPrForBranch(item.repo, issueBranchName(issueNum));
+    if (merged.status === "unknown") {
+      this.deps.store.finishWorkItem(item.id, "failed", { summary: "issue_implement refused: lookup_failed:merged_pr", nextRetryAt: now + 6 * 3600_000 }, now);
+      this.deps.store.audit("issue.implement_refused", item.id, { repo: item.repo, issueNumber: issueNum, reason: "merged_pr_unknown" }, now);
+      return true;
+    }
+    if (merged.status === "merged") {
+      this.deps.store.finishWorkItem(item.id, "blocked", { summary: `issue_implement refused: already_merged:PR #${merged.number}` }, now);
+      this.deps.store.audit("issue.implement_refused", item.id, { repo: item.repo, issueNumber: issueNum, reason: "already_merged" }, now);
       return true;
     }
     return false;

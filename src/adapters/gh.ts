@@ -730,6 +730,7 @@ export class GhAdapter {
       }
       if (pr.number !== prNumber) return baseFail(`malformed graphql: pullRequest number ${pr.number} != ${prNumber}`, "malformed");
       if (typeof pr.isDraft !== "boolean") return baseFail("malformed graphql: missing isDraft", "malformed");
+      if (typeof pr.body !== "string") return baseFail("malformed graphql: missing body", "malformed");
       const threadFault = connectionFault(pr.reviewThreads, "reviewThreads", "hasNextPage", REVIEW_THREAD_CAP);
       if (threadFault) return baseFail(threadFault.error, threadFault.failureClass);
       const commentFault = connectionFault(pr.comments, "comments", "hasPreviousPage", COMMENT_CAP);

@@ -597,7 +597,7 @@ export async function runGitHubScan(
         const hasConflict = pr.mergeable === "CONFLICTING" || readiness?.mergeable === "CONFLICTING";
         const listedBody = typeof pr.body === "string" ? pr.body : "";
         const inspectedBody = readiness?.ok ? readiness.body : "";
-        // A listed body marker must survive a successful inspect that omitted or shortened body.
+        // The list and the inspect read the body at different moments. A marker in either one holds the PR.
         const holdReason = detectPrHoldReason(
           readiness?.ok
             ? {
@@ -960,6 +960,7 @@ export async function runGitHubScan(
         }
         // Owner approval does not override a workflow label: an approved issue can still be blocked or in progress elsewhere.
         if (isNonActionableIssueLabel(labels)) {
+          stopQueued(store, "issue_implement", repoCfg.repo, `issue#${issue.number}`, `${HELD_PREFIX}workflow label`, now);
           continue;
         }
         const branchName = issueBranchName(issue.number);

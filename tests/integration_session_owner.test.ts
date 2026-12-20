@@ -11,6 +11,7 @@ import { loadConfig } from "../src/config.ts";
 import { AutoloopOrchestrator } from "../src/orchestrator.ts";
 import { AutoloopStore } from "../src/store.ts";
 import {
+  HELD_PREFIX,
   detectPrHoldReason,
   evaluatePrAutoMergeEligibility,
   prFixStartHold,
@@ -445,7 +446,15 @@ describe("integration-session owner hold", () => {
     }
   });
 
-  test("a queued issue implement is refused at dispatch when the live issue needs an owner", async () => {
+  const merged = { exitCode: 0, stderr: "", stdout: JSON.stringify([{ number: 40, url: "https://github.com/acme/demo/pull/40", state: "MERGED" }]) };
+  const none = { exitCode: 0, stderr: "", stdout: "[]" };
+  test.each([
+    ["needs an owner", "Needs implementation", ["needs-owner"], none, "blocked", "owner_boundary"],
+    ["is approved but still blocked", "Needs implementation", ["owner-approved", "status:blocked"], none, "blocked", HELD_PREFIX],
+    ["names a PR in its title", "Follow up PR #9", [], none, "blocked", HELD_PREFIX],
+    ["already has a merged PR", "Needs implementation", [], merged, "blocked", "already_merged"],
+    ["has an unreadable merge state", "Needs implementation", [], { exitCode: 1, stderr: "down", stdout: "" }, "failed", "lookup_failed"],
+  ] as const)("a queued issue implement is refused at dispatch when the live issue %s", async (_case, title, labels, mergedPrs, state, reason) => {
     const root = mkdtempSync(join(tmpdir(), "al-iso-issue-owner-"));
     const dbPath = join(root, "bridge.sqlite");
     const cfg = loadConfig();
@@ -464,13 +473,14 @@ describe("integration-session owner hold", () => {
             stderr: "",
             stdout: JSON.stringify({
               number: 31,
-              title: "Needs implementation",
+              title,
               state: "OPEN",
               url: "https://github.com/acme/demo/issues/31",
-              labels: [{ name: "needs-owner" }],
+              labels: labels.map((name) => ({ name })),
             }),
           };
         }
+        if (args[0] === "pr" && args[1] === "list" && args.includes("autoloop/issue-31")) return mergedPrs;
         return { exitCode: 1, stderr: "unexpected", stdout: "" };
       },
     });
@@ -510,7 +520,8 @@ describe("integration-session owner hold", () => {
       });
       const result = await orch.dispatchQueuedItems(true, 20);
       expect(result.dispatched).toBe(0);
-      expect(store.getWorkItem(item.id)?.state).toBe("blocked");
+      expect(store.getWorkItem(item.id)?.state).toBe(state);
+      expect(store.getWorkItem(item.id)?.resultSummary).toContain(reason);
       expect(hideCalls).toEqual([]);
     } finally {
       store.close();
