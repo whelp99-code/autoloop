@@ -16,6 +16,26 @@ import type {
   WorkRun,
 } from "./types.ts";
 
+export interface AuditRecord {
+  id: number;
+  eventType: string;
+  refId: string | null;
+  detail: Record<string, unknown>;
+  createdAt: number;
+}
+
+export interface GithubTargetLatest {
+  repo: string;
+  targetRef: string;
+  latestId: string;
+  latestState: WorkItemState;
+  latestKind: string;
+  latestUpdatedAt: number;
+  latestSummary: string | null;
+  rowCount: number;
+  failedRowCount: number;
+}
+
 export interface UpsertGapInput {
   gapKey: string;
   category: GapCategory;
@@ -781,6 +801,69 @@ export class AutoloopStore {
          updated_at = excluded.updated_at`,
       [cursorKey, JSON.stringify(value), now],
     );
+  }
+
+  listAudits(filter?: { eventType?: string; limit?: number }): AuditRecord[] {
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+    if (filter?.eventType) {
+      clauses.push("event_type = ?");
+      params.push(filter.eventType);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const limit = filter?.limit ?? 500;
+    params.push(limit);
+    const rows = this.db
+      .query(
+        `SELECT id, event_type, ref_id, detail_json, created_at FROM audit_log ${where} ORDER BY created_at DESC, id DESC LIMIT ?`,
+      )
+      .all(...params) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: Number(r.id),
+      eventType: String(r.event_type),
+      refId: (r.ref_id as string | null) ?? null,
+      detail: JSON.parse(String(r.detail_json || "{}")) as Record<string, unknown>,
+      createdAt: Number(r.created_at),
+    }));
+  }
+
+  listGithubTargetLatest(): GithubTargetLatest[] {
+    const rows = this.db
+      .query(
+        `SELECT repo, target_ref, id, state, kind, updated_at, result_summary, row_count, failed_row_count
+         FROM (
+           SELECT
+             repo,
+             target_ref,
+             id,
+             state,
+             kind,
+             updated_at,
+             result_summary,
+             COUNT(*) OVER (PARTITION BY repo, target_ref) AS row_count,
+             SUM(CASE WHEN state = 'failed' THEN 1 ELSE 0 END) OVER (PARTITION BY repo, target_ref) AS failed_row_count,
+             ROW_NUMBER() OVER (
+               PARTITION BY repo, target_ref
+               ORDER BY updated_at DESC, created_at DESC, id DESC
+             ) AS rn
+           FROM work_items
+           WHERE track = 'github' AND repo IS NOT NULL AND target_ref IS NOT NULL
+         )
+         WHERE rn = 1
+         ORDER BY repo ASC, target_ref ASC`,
+      )
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      repo: String(r.repo),
+      targetRef: String(r.target_ref),
+      latestId: String(r.id),
+      latestState: String(r.state) as WorkItemState,
+      latestKind: String(r.kind),
+      latestUpdatedAt: Number(r.updated_at),
+      latestSummary: (r.result_summary as string | null) ?? null,
+      rowCount: Number(r.row_count),
+      failedRowCount: Number(r.failed_row_count),
+    }));
   }
 
   audit(eventType: string, refId: string | null, detail: Record<string, unknown>, now = Date.now()): void {

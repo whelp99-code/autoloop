@@ -153,6 +153,15 @@ async function spawnAiOnce(
   };
 }
 
+export const AI_REVIEW_TIMEOUT_FLOOR_MS = 120_000;
+export const AI_REVIEW_TIMEOUT_CAP_MS = 600_000;
+
+/** PR review bound. The old 90s kill produced exit 124 before a verdict; config stays capped. */
+export function boundedAiReviewTimeoutMs(configuredSeconds: number | undefined): number {
+  const configuredMs = (configuredSeconds ?? 360) * 1000;
+  return Math.min(AI_REVIEW_TIMEOUT_CAP_MS, Math.max(AI_REVIEW_TIMEOUT_FLOOR_MS, configuredMs));
+}
+
 export async function runAiCliPrompt(
   plannerBin: string,
   prompt: string,

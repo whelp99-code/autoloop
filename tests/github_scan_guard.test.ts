@@ -191,6 +191,15 @@ describe("github scan guards", () => {
               ]),
             };
           }
+          if (args[0] === "api" && args[1] === "graphql") {
+            const number = Number(args.find((arg) => arg.startsWith("pr="))?.slice(3));
+            if (number !== 3) return { exitCode: 1, stderr: "down", stdout: "" };
+            return {
+              exitCode: 0,
+              stderr: "",
+              stdout: readinessPayload(pr(3, { isDraft: true, title: "Safe draft promotion" }), { body: "no hold" }),
+            };
+          }
           if (args[0] === "issue" && args[1] === "list") return { exitCode: 0, stderr: "", stdout: "[]" };
           if (args[0] === "api" || args[0] === "run") return { exitCode: 0, stderr: "", stdout: "[]" };
           return { exitCode: 1, stderr: "not stubbed", stdout: "" };
@@ -318,6 +327,7 @@ describe("github scan guards", () => {
         failingChecks: [],
         pendingChecks: [],
         codexHasUnresolvedFindings: false,
+        codexReviewState: "absent",
         allowMergeCommit: false,
         allowSquashMerge: true,
         allowRebaseMerge: false,
@@ -393,6 +403,16 @@ describe("github scan guards", () => {
                 exitCode: 0,
                 stderr: "",
                 stdout: readinessPayload(item, {}, [{ message: "field unavailable" }]),
+              };
+            }
+            if (number === 7) {
+              return {
+                exitCode: 0,
+                stderr: "",
+                stdout: readinessPayload(
+                  pr(7, { isDraft: true, title: "Notion update", labels: [{ name: "owner-approved" }] }),
+                  { body: "no hold" },
+                ),
               };
             }
             return { exitCode: 1, stderr: "connection reset", stdout: "" };

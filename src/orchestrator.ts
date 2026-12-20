@@ -23,7 +23,14 @@ import { runDbMaintenance, runStateRetention } from "./retention.ts";
 import { pruneStaleWorktrees } from "./worktree-gc.ts";
 import type { AutoloopStore } from "./store.ts";
 import { runBacklogScan } from "./tracks/backlog.ts";
-import { evaluatePrAutoMergeEligibility, findRepoConfig, probeGitHubChanges, runGitHubScan } from "./tracks/github.ts";
+import {
+  evaluatePrAutoMergeEligibility,
+  findRepoConfig,
+  INTEGRATION_SESSION_OWNER_HOLD,
+  prFixStartHold,
+  probeGitHubChanges,
+  runGitHubScan,
+} from "./tracks/github.ts";
 import { synthesizeCompletedGoals } from "./tracks/goal.ts";
 import { runHealthSweep } from "./tracks/health.ts";
 import type { AutoloopConfig, ExecutionBackend, RepoConfig, TickSummary, WorkItem, WorkRun } from "./types.ts";
@@ -204,6 +211,63 @@ export class AutoloopOrchestrator {
   private scanTail: Promise<void> = Promise.resolve();
 
   constructor(private readonly deps: OrchestratorDeps) {}
+
+  /** Re-read the PR immediately before Hide/HC. A failed inspect or a hold means do not start implementation. */
+  private async refusePrFixBeforeImplementation(item: WorkItem, now: number): Promise<boolean> {
+    const prNum = typeof item.payload.prNumber === "number" ? item.payload.prNumber : null;
+    if (!item.repo || prNum == null) {
+      const reason = "pr_inspect_failed:missing_target";
+      this.deps.store.finishWorkItem(item.id, "blocked", { summary: `pr_fix refused before Hide/HC: ${reason}` }, now);
+      this.deps.store.audit("pr.fix_refused", item.id, { reason }, now);
+      return true;
+    }
+    let readiness;
+    try {
+      readiness = await this.deps.gh.inspectPrMergeReadiness(item.repo, prNum);
+    } catch (err) {
+      const reason = `pr_inspect_failed:${err instanceof Error ? err.message : String(err)}`;
+      this.deps.store.finishWorkItem(item.id, "blocked", { summary: `pr_fix refused before Hide/HC: ${reason}` }, now);
+      this.deps.store.audit("pr.fix_refused", item.id, { repo: item.repo, prNumber: prNum, reason }, now);
+      return true;
+    }
+    const reason = prFixStartHold(readiness);
+    if (!reason) return false;
+    this.deps.store.finishWorkItem(item.id, "blocked", { summary: `pr_fix refused before Hide/HC: ${reason}` }, now);
+    this.deps.store.audit("pr.fix_refused", item.id, { repo: item.repo, prNumber: prNum, reason }, now);
+    if (readiness.ok && reason === INTEGRATION_SESSION_OWNER_HOLD) {
+      const head = readiness.headRefOid || item.headSha || "unknown";
+      this.deps.store.enqueueWorkItem(
+        {
+          dedupeKey: `gh:pr_inspect:${item.repo}#${prNum}:${head.slice(0, 12)}:integration-session`,
+          track: "github",
+          kind: "pr_inspect",
+          source: "github",
+          repo: item.repo,
+          targetRef: `pr#${prNum}`,
+          headSha: readiness.headRefOid || item.headSha,
+          title: `[PR Inspect] ${item.repo} #${prNum}: ${readiness.title.slice(0, 80)}`,
+          description: [
+            `PR: ${readiness.url}`,
+            `Explicit Hold Marker Detected: ${reason} (read-only hold)`,
+            "Integration-session owner: read-only inspect only. Do not fix, mark ready, or merge.",
+          ].join("\n"),
+          payload: {
+            url: readiness.url,
+            prNumber: prNum,
+            headRefName: readiness.headRefName,
+            baseRefName: readiness.baseRefName,
+            headRefOid: readiness.headRefOid,
+            localPath: item.payload.localPath ?? null,
+            testCommand: item.payload.testCommand ?? "",
+            preferHide: false,
+          },
+          priority: 55,
+        },
+        now,
+      );
+    }
+    return true;
+  }
 
   private async prepareExecutionCwd(item: WorkItem): Promise<{
     cwd: string;
@@ -1052,6 +1116,10 @@ export class AutoloopOrchestrator {
 
       const receiptsDir = join(this.deps.config.stateDir, "receipts");
       mkdirSync(receiptsDir, { recursive: true, mode: 0o700 });
+
+      if (leased.kind === "pr_fix" && (await this.refusePrFixBeforeImplementation(leased, now))) {
+        continue;
+      }
 
       const runId = `run_${crypto.randomUUID().slice(0, 12)}`;
       const receiptJsonPath = join(receiptsDir, `${leased.id}-${runId}.json`);

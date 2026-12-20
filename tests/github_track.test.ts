@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { GhAdapter, parseCodexHasUnresolvedFindings, type PrMergeReadiness } from "../src/adapters/gh.ts";
+import { GhAdapter, parseCodexHasUnresolvedFindings, parseCodexReviewState, type PrMergeReadiness } from "../src/adapters/gh.ts";
 import { HcAdapter } from "../src/adapters/hc.ts";
 import { HideAdapter } from "../src/adapters/hide.ts";
 import { SlackReadAdapter } from "../src/adapters/slack.ts";
@@ -11,14 +11,19 @@ import { AutoloopOrchestrator } from "../src/orchestrator.ts";
 import { AutoloopStore } from "../src/store.ts";
 import { dependencyInstallCommand, repoNodeBinDir } from "../src/node-runtime.ts";
 import {
+  blockEvidenceFingerprint,
   chunkPrDiff,
   detectPrHoldReason,
   evaluatePrAutoMergeEligibility,
   isDeferredIssue,
+  isNonActionableIssueLabel,
   ownerBoundaryCategory,
+  rejudgeAction,
   retryableDedupeKey,
   runGitHubScan,
 } from "../src/tracks/github.ts";
+import { boundedAiReviewTimeoutMs } from "../src/ai.ts";
+import { partitionHealthView, partitionWorkOutcomes } from "../src/report.ts";
 
 function makeReadiness(overrides: Partial<PrMergeReadiness> = {}): PrMergeReadiness {
   return {
@@ -40,6 +45,7 @@ function makeReadiness(overrides: Partial<PrMergeReadiness> = {}): PrMergeReadin
     failingChecks: [],
     pendingChecks: [],
     codexHasUnresolvedFindings: false,
+    codexReviewState: "absent",
     allowMergeCommit: true,
     allowSquashMerge: true,
     allowRebaseMerge: true,
@@ -148,8 +154,83 @@ describe("Track 1 GitHub scanner & fail-closed PR auto-merge", () => {
     const resolvedComment =
       'All resolved <!-- codex-review-state:v1 {"code_review":{"commit_sha":"sha111","status":"completed","has_unresolved_findings":false}} -->';
     expect(parseCodexHasUnresolvedFindings([unresolvedComment], "sha111")).toBe(true);
+    expect(parseCodexReviewState([unresolvedComment], "sha111")).toBe("unresolved");
     expect(parseCodexHasUnresolvedFindings([unresolvedComment, resolvedComment], "sha111")).toBe(false);
     expect(parseCodexHasUnresolvedFindings([unresolvedComment], "sha222")).toBe(false);
+    const failedReview =
+      'Codex failed <!-- codex-review-state:v1 {"code_review":{"commit_sha":"sha111","status":"failed","has_unresolved_findings":true}} -->';
+    expect(parseCodexReviewState([failedReview], "sha111")).toBe("unavailable");
+    expect(parseCodexHasUnresolvedFindings([failedReview], "sha111")).toBe(false);
+    expect(
+      evaluatePrAutoMergeEligibility(makeReadiness({ codexReviewState: "unavailable" }), {
+        expectedHeadSha: "e7d47d9571f439f6785faa5b9d11af73112064ee",
+        hasLocalTestCommand: false,
+        aiReviewVerdict: null,
+        aiReviewRequired: true,
+      }).reason,
+    ).toBe("codex_review_unavailable");
+    expect(
+      evaluatePrAutoMergeEligibility(makeReadiness({ codexReviewState: "unavailable" }), {
+        expectedHeadSha: "e7d47d9571f439f6785faa5b9d11af73112064ee",
+        hasLocalTestCommand: false,
+        aiReviewVerdict: "PASS",
+        aiReviewRequired: true,
+      }).eligible,
+    ).toBe(true);
+    expect(
+      evaluatePrAutoMergeEligibility(
+        makeReadiness({ codexHasUnresolvedFindings: true, codexReviewState: "unresolved" }),
+        {
+          expectedHeadSha: "e7d47d9571f439f6785faa5b9d11af73112064ee",
+          hasLocalTestCommand: false,
+          aiReviewVerdict: "PASS",
+          aiReviewRequired: true,
+        },
+      ).reason,
+    ).toBe("codex_unresolved_findings");
+    const sameEvidence = blockEvidenceFingerprint({
+      headSha: "abc",
+      failing: ["ci"],
+      conflict: false,
+      unresolvedCount: 0,
+      codexState: "unavailable",
+      aiBlockedReason: null,
+    });
+    const changedEvidence = blockEvidenceFingerprint({
+      headSha: "abc",
+      failing: ["ci"],
+      conflict: false,
+      unresolvedCount: 0,
+      codexState: "clear",
+      aiBlockedReason: null,
+    });
+    expect(rejudgeAction(sameEvidence, sameEvidence)).toBe("skip");
+    expect(rejudgeAction(sameEvidence, changedEvidence)).toBe("enqueue");
+    expect(rejudgeAction(null, sameEvidence)).toBe("enqueue");
+    expect(boundedAiReviewTimeoutMs(undefined)).toBe(360_000);
+    expect(boundedAiReviewTimeoutMs(90)).toBe(120_000);
+    expect(boundedAiReviewTimeoutMs(900)).toBe(600_000);
+    const split = partitionWorkOutcomes(
+      [
+        { id: "merged-item", resultSummary: "Auto-merged" },
+        { id: "held-item", resultSummary: "Auto-merge held" },
+      ],
+      new Set(["merged-item"]),
+    );
+    expect(split.merged.map((item) => item.id)).toEqual(["merged-item"]);
+    expect(split.completedNotMerged.map((item) => item.id)).toEqual(["held-item"]);
+    const health = partitionHealthView(
+      [
+        { targetId: "live", lastStatus: "down", consecutiveFailures: 3 },
+        { targetId: "old", lastStatus: "healthy", consecutiveFailures: 0 },
+      ],
+      [
+        { targetId: "live", status: "down" },
+        { targetId: "old", status: "degraded" },
+      ],
+    );
+    expect(health.active.map((target) => target.targetId)).toEqual(["live"]);
+    expect(health.historical.map((event) => event.targetId)).toEqual(["old"]);
 
     const cfg = loadConfig();
     const calls: string[][] = [];
@@ -1162,6 +1243,31 @@ describe("Autonomous issue/PR routing with owner boundaries", () => {
     expect(isDeferredIssue("[DEFERRED] 멈춘 뒤 진행 현황", [])).toBe(true);
     expect(isDeferredIssue("Refresh docs", ["wontfix"])).toBe(true);
     expect(isDeferredIssue("Refresh docs", [])).toBe(false);
+    expect(isNonActionableIssueLabel(["status:blocked", "tracker:github"])).toBe(true);
+    expect(isNonActionableIssueLabel(["status:in-review"])).toBe(true);
+    expect(isNonActionableIssueLabel(["status:in-progress"])).toBe(true);
+    expect(isNonActionableIssueLabel(["ci-blocked"])).toBe(true);
+    expect(isNonActionableIssueLabel(["program:engineer-workflow"])).toBe(true);
+    expect(isNonActionableIssueLabel(["bug", "tracker:github"])).toBe(false);
+  });
+
+  test("repoNodeBinDir resolves major-only .node-version-blro to highest matching nvm version", () => {
+    const tmpRoot = mkdtempSync("/dev/shm/autoloop-node-");
+    const repoDir = join(tmpRoot, "repo");
+    const nvmDir = join(tmpRoot, "nvm");
+    mkdirSync(repoDir, { recursive: true });
+    mkdirSync(join(nvmDir, "v22.10.0", "bin"), { recursive: true });
+    mkdirSync(join(nvmDir, "v22.23.2", "bin"), { recursive: true });
+    mkdirSync(join(nvmDir, "v24.1.0", "bin"), { recursive: true });
+    writeFileSync(join(nvmDir, "v22.10.0", "bin", "node"), "");
+    writeFileSync(join(nvmDir, "v22.23.2", "bin", "node"), "");
+    writeFileSync(join(nvmDir, "v24.1.0", "bin", "node"), "");
+    writeFileSync(join(repoDir, ".node-version-blro"), "22\n");
+    try {
+      expect(repoNodeBinDir(repoDir, nvmDir)).toBe(join(nvmDir, "v22.23.2", "bin"));
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
   });
 
   test("owner-approved and hold labels settle owner decisions and reopen work inside the approved scope", async () => {
@@ -1404,7 +1510,50 @@ describe("Autonomous issue/PR routing with owner boundaries", () => {
           }
           if (args[0] === "api" && args[1] === "graphql") {
             graphqlCalls.push(args.join(" "));
-            return { exitCode: 1, stderr: "not stubbed", stdout: "" };
+            const number = Number(args.find((arg) => arg.startsWith("pr="))?.slice(3));
+            if (number !== 119) return { exitCode: 1, stderr: "not stubbed", stdout: "" };
+            const head = `head${number}`.padEnd(40, "0");
+            return {
+              exitCode: 0,
+              stderr: "",
+              stdout: JSON.stringify({
+                data: {
+                  repository: {
+                    mergeCommitAllowed: true,
+                    squashMergeAllowed: true,
+                    rebaseMergeAllowed: false,
+                    pullRequest: {
+                      number,
+                      title: "Fix gated AI classification and correction replay",
+                      body: "no hold",
+                      url: `https://github.com/whelp99-code/demo/pull/${number}`,
+                      state: "OPEN",
+                      isDraft: true,
+                      baseRefName: "main",
+                      headRefName: "fix/ai",
+                      headRefOid: head,
+                      mergeable: "MERGEABLE",
+                      mergeStateStatus: "CLEAN",
+                      reviewDecision: "",
+                      labels: { pageInfo: { hasNextPage: false }, nodes: [] },
+                      reviewThreads: { pageInfo: { hasNextPage: false }, nodes: [] },
+                      comments: { pageInfo: { hasPreviousPage: false }, nodes: [{ body: "note" }] },
+                      commits: {
+                        nodes: [
+                          {
+                            commit: {
+                              statusCheckRollup: {
+                                contexts: { pageInfo: { hasNextPage: false }, nodes: [] },
+                              },
+                            },
+                          },
+                        ],
+                      },
+                    },
+                  },
+                },
+              }),
+            };
           }
           if (args[0] === "api" || args[0] === "run") return { exitCode: 0, stderr: "", stdout: "[]" };
           return { exitCode: 1, stderr: "unexpected", stdout: "" };
