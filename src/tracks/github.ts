@@ -251,11 +251,10 @@ export function retryableDedupeKey(
   return key;
 }
 
-/** Block implements queued before the issue was held or started needing an owner decision. Running ones are left alone. */
-function stopQueuedIssueImplements(store: AutoloopStore, repo: string, issueNumber: number, summary: string, now: number): void {
-  const targetRef = `issue#${issueNumber}`;
+/** Block work queued before its issue or PR was held, merged, or started needing an owner decision. Running items are left alone. */
+function stopQueued(store: AutoloopStore, kind: "issue_implement" | "pr_fix", repo: string, targetRef: string, summary: string, now: number): void {
   for (const item of store.listWorkItems({ track: "github", state: "queued", limit: 1000 })) {
-    if (item.repo !== repo || item.targetRef !== targetRef || item.kind !== "issue_implement") continue;
+    if (item.repo !== repo || item.targetRef !== targetRef || item.kind !== kind) continue;
     store.finishWorkItem(item.id, "blocked", { summary }, now);
   }
 }
@@ -602,6 +601,7 @@ export async function runGitHubScan(
                 labels: prLabels,
               },
         );
+        if (holdReason) stopQueued(store, "pr_fix", repoCfg.repo, `pr#${pr.number}`, `PR is held: ${holdReason}`, now);
         const readinessGap = readinessBlocksAutoFix(readiness, pr);
         const unresolvedCount = readiness?.ok ? readiness.unresolvedThreadCount : 0;
         const codexState = readiness?.ok ? readiness.codexReviewState : "absent";
@@ -917,7 +917,7 @@ export async function runGitHubScan(
         const issueOwnerKey = `gh:issue_owner:${repoCfg.repo}#${issue.number}`;
         if (isDeferredIssue(issue.title, labels)) {
           settleOwnerDecision(store, issueOwnerKey, "hold", now);
-          stopQueuedIssueImplements(store, repoCfg.repo, issue.number, "Issue is deferred or held", now);
+          stopQueued(store, "issue_implement", repoCfg.repo, `issue#${issue.number}`, "Issue is deferred or held", now);
           continue;
         }
         const issueApproved = labels.includes(OWNER_APPROVED_LABEL);
@@ -939,9 +939,10 @@ export async function runGitHubScan(
             },
             now,
           );
-          stopQueuedIssueImplements(store, repoCfg.repo, issue.number, `Owner decision required (${boundary})`, now);
+          stopQueued(store, "issue_implement", repoCfg.repo, `issue#${issue.number}`, `Owner decision required (${boundary})`, now);
           continue;
         }
+        // Owner approval does not override a workflow label: an approved issue can still be blocked or in progress elsewhere.
         if (isNonActionableIssueLabel(labels)) {
           continue;
         }
@@ -981,6 +982,7 @@ export async function runGitHubScan(
             }
           }
           if (everySettled && mergedRef) {
+            stopQueued(store, "issue_implement", repoCfg.repo, `issue#${issue.number}`, `PR #${mergedRef.number} is already merged`, now);
             recordIssueRevalidation(
               store,
               {
@@ -1003,6 +1005,7 @@ export async function runGitHubScan(
           continue;
         }
         if (merged.status === "merged") {
+          stopQueued(store, "issue_implement", repoCfg.repo, `issue#${issue.number}`, `PR #${merged.number} is already merged`, now);
           recordIssueRevalidation(
             store,
             {

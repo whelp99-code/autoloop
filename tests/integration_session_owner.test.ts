@@ -300,6 +300,26 @@ describe("integration-session owner hold", () => {
         }),
       ).toBe("blocked_owner_boundary_owner_label");
 
+      const queuedBeforeMarker = store.enqueueWorkItem(
+        {
+          dedupeKey: "queued-pr-fix-101",
+          track: "github",
+          kind: "pr_fix",
+          source: "github",
+          repo: REPO,
+          targetRef: "pr#101",
+          headSha: sha(101),
+          title: "[PR Fix] queued before the marker",
+          description: "the scan sees the marker only in the listed body",
+          payload: { prNumber: 101, preferHide: true, localPath: repoDir },
+          priority: 90,
+        },
+        1_700_000_000_040,
+      ).item;
+      await runGitHubScan(cfg, store, gh, 1_700_000_000_050, true);
+      expect(store.getWorkItem(queuedBeforeMarker.id)?.state).toBe("blocked");
+      expect(store.getWorkItem(items.find((item) => item.targetRef === "pr#102")!.id)?.state).toBe("queued");
+
       gh.omitBody.delete(101);
       const stale = store.enqueueWorkItem(
         {

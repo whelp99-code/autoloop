@@ -779,6 +779,66 @@ describe("github status report", () => {
     }
   });
 
+  test("stops a queued implement once its PR merged and keeps workflow labels above owner approval", async () => {
+    const { store } = openFixture();
+    const repoDir = mkdtempSync(join(tmpdir(), "al-gh-merged-queued-"));
+    dirs.push(repoDir);
+    const cfg = loadConfig();
+    cfg.github.autoImplementIssues = true;
+    cfg.github.promoteSafeDrafts = false;
+    cfg.github.maxNewTasksPerScan = 10;
+    cfg.github.repos = [{ repo: "acme/demo", localPath: repoDir, defaultBranch: "main", testCommand: "bun test" }];
+    const queued = [15, 145].map((number) =>
+      store.enqueueWorkItem({
+        dedupeKey: `gh:issue_impl:acme/demo#${number}`,
+        track: "github",
+        kind: "issue_implement",
+        source: "github",
+        repo: "acme/demo",
+        targetRef: `issue#${number}`,
+        title: `[Issue Implement] acme/demo #${number}`,
+        description: "queued before the PR merged",
+        payload: { issueNumber: number, preferHide: true },
+        priority: 65,
+      }, 1_000).item,
+    );
+    const issue = (number: number, title: string, labels: string[] = []) => ({
+      number,
+      title,
+      url: `https://github.com/acme/demo/issues/${number}`,
+      updatedAt: "2026-12-19T00:00:00Z",
+      labels: labels.map((name) => ({ name })),
+    });
+    const merged = (number: number, headRefName: string) => ({ number, url: `https://github.com/acme/demo/pull/${number}`, state: "MERGED", headRefName });
+    const gh = new GhAdapter(cfg, {
+      async exec(args) {
+        const reply = (value: unknown) => ({ exitCode: 0, stderr: "", stdout: JSON.stringify(value) });
+        if (args[0] === "pr" && args[1] === "view") return reply(merged(144, "review/sb145"));
+        if (args[0] === "pr" && args[1] === "list") {
+          return reply(args.includes("merged") && args.includes("autoloop/issue-15") ? [merged(40, "autoloop/issue-15")] : []);
+        }
+        if (args[0] === "issue" && args[1] === "list") {
+          return reply([
+            issue(15, "Waiting on merged PR"),
+            issue(145, "Fix six review findings on PR #144"),
+            issue(107, "Approved but still blocked", ["owner-approved", "status:blocked"]),
+          ]);
+        }
+        if (args[0] === "api" || args[0] === "run") return reply([]);
+        return { exitCode: 1, stderr: "unexpected", stdout: "" };
+      },
+    });
+    try {
+      await runGitHubScan(cfg, store, gh, 2_000, true);
+      expect(queued.map((item) => store.getWorkItem(item.id)?.state)).toEqual(["blocked", "blocked"]);
+      const items = store.listWorkItems({ track: "github", limit: 20 });
+      expect(items.filter((item) => item.kind === "issue_revalidate").map((item) => item.targetRef).sort()).toEqual(["issue#145", "issue#15"]);
+      expect(items.filter((item) => item.targetRef === "issue#107")).toEqual([]);
+    } finally {
+      store.close();
+    }
+  });
+
   test("records an owner decision for a non-actionable issue and does not implement it", async () => {
     const { store } = openFixture();
     const repoDir = mkdtempSync(join(tmpdir(), "al-gh-owner-label-"));
