@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { GhAdapter, type GhPrSummary, type PrMergeReadiness } from "../src/adapters/gh.ts";
@@ -419,6 +419,246 @@ describe("integration-session owner hold", () => {
       expect(hideCalls).toEqual([]);
       expect(hcCalls).toEqual([]);
       expect(store.listWorkItems({ track: "github" }).map((row) => row.kind)).toEqual(["pr_fix"]);
+    } finally {
+      store.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("a queued issue implement is refused at dispatch when the live issue needs an owner", async () => {
+    const root = mkdtempSync(join(tmpdir(), "al-iso-issue-owner-"));
+    const dbPath = join(root, "bridge.sqlite");
+    const cfg = loadConfig();
+    cfg.dbPath = dbPath;
+    cfg.stateDir = root;
+    cfg.maxConcurrentExecutions = 1;
+    cfg.agentBackend.dryDispatch = false;
+    cfg.agentBackend.hidePreferredWhenConnected = true;
+    cfg.github.repos = [{ repo: REPO, localPath: root, testCommand: "", defaultBranch: "main" }];
+    const store = new AutoloopStore(dbPath);
+    const gh = new GhAdapter(cfg, {
+      async exec(args) {
+        if (args[0] === "issue" && args[1] === "view") {
+          return {
+            exitCode: 0,
+            stderr: "",
+            stdout: JSON.stringify({
+              number: 31,
+              title: "Needs implementation",
+              state: "OPEN",
+              url: "https://github.com/acme/demo/issues/31",
+              labels: [{ name: "needs-owner" }],
+            }),
+          };
+        }
+        return { exitCode: 1, stderr: "unexpected", stdout: "" };
+      },
+    });
+    const hideCalls: string[] = [];
+    const hide = {
+      spawnAgent: async () => {
+        hideCalls.push("spawn");
+        return { ok: true, agentId: "h1" };
+      },
+      pickRegisteredCwd: () => {
+        hideCalls.push("pick");
+        return root;
+      },
+    } as unknown as HideAdapter;
+    const hc = { runBg: async () => ({ ok: true, stdout: "", stderr: "" }) } as unknown as HcAdapter;
+    try {
+      const item = store.enqueueWorkItem({
+        dedupeKey: `gh:issue_impl:${REPO}#31`,
+        track: "github",
+        kind: "issue_implement",
+        source: "github",
+        repo: REPO,
+        targetRef: "issue#31",
+        title: "[Issue Implement] #31",
+        description: "queued before the label",
+        payload: { issueNumber: 31, preferHide: true, hideMode: "mission_conductor" },
+        priority: 65,
+      }, 10).item;
+      const orch = new AutoloopOrchestrator({
+        config: cfg as AutoloopConfig,
+        store,
+        hc,
+        hide,
+        gh,
+        slack: {} as SlackReadAdapter,
+        health: {} as SystemdHealthAdapter,
+      });
+      const result = await orch.dispatchQueuedItems(true, 20);
+      expect(result.dispatched).toBe(0);
+      expect(store.getWorkItem(item.id)?.state).toBe("blocked");
+      expect(hideCalls).toEqual([]);
+    } finally {
+      store.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("a thrown issue lookup before issue_implement does not start Hide or HC", async () => {
+    const root = mkdtempSync(join(tmpdir(), "al-iso-issue-throw-"));
+    const dbPath = join(root, "bridge.sqlite");
+    const cfg = loadConfig();
+    cfg.dbPath = dbPath;
+    cfg.stateDir = root;
+    cfg.maxConcurrentExecutions = 1;
+    cfg.agentBackend.dryDispatch = false;
+    cfg.github.repos = [{ repo: REPO, localPath: root, testCommand: "", defaultBranch: "main" }];
+    const store = new AutoloopStore(dbPath);
+    const gh = new GhAdapter(cfg, {
+      async exec() {
+        throw new Error("issue view down");
+      },
+    });
+    const hideCalls: string[] = [];
+    const hcCalls: string[] = [];
+    const hide = {
+      spawnAgent: async () => {
+        hideCalls.push("spawn");
+        return { ok: true };
+      },
+    } as unknown as HideAdapter;
+    const hc = {
+      runBg: async () => {
+        hcCalls.push("runBg");
+        return { ok: true, stdout: "", stderr: "" };
+      },
+    } as unknown as HcAdapter;
+    try {
+      const item = store.enqueueWorkItem({
+        dedupeKey: "gh:issue_impl:acme/demo#44",
+        track: "github",
+        kind: "issue_implement",
+        source: "github",
+        repo: REPO,
+        targetRef: "issue#44",
+        title: "[Issue Implement] #44",
+        description: "lookup throws",
+        payload: { issueNumber: 44, preferHide: true },
+        priority: 65,
+      }, 10).item;
+      const orch = new AutoloopOrchestrator({
+        config: cfg as AutoloopConfig,
+        store,
+        hc,
+        hide,
+        gh,
+        slack: {} as SlackReadAdapter,
+        health: {} as SystemdHealthAdapter,
+      });
+      expect((await orch.dispatchQueuedItems(true, 20)).dispatched).toBe(0);
+      expect((await orch.dispatchQueuedItems(true, 21)).dispatched).toBe(0);
+      const stopped = store.getWorkItem(item.id);
+      expect(stopped?.state).toBe("failed");
+      expect(hideCalls).toEqual([]);
+      expect(hcCalls).toEqual([]);
+      expect(store.listWorkItems({ track: "github", limit: 10 })).toHaveLength(1);
+    } finally {
+      store.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("owner approval can implement again after a queued implement was stopped", async () => {
+    const root = mkdtempSync(join(tmpdir(), "al-iso-issue-approved-"));
+    const repoDir = join(root, "repo");
+    const dbPath = join(root, "bridge.sqlite");
+    mkdirSync(repoDir, { recursive: true });
+    const init = Bun.spawn(["git", "init", "-q"], { cwd: repoDir, stdout: "pipe", stderr: "pipe" });
+    expect(await init.exited).toBe(0);
+    const cfg = loadConfig();
+    cfg.dbPath = dbPath;
+    cfg.stateDir = root;
+    cfg.maxConcurrentExecutions = 1;
+    cfg.agentBackend.dryDispatch = false;
+    cfg.agentBackend.hidePreferredWhenConnected = true;
+    cfg.github.autoImplementIssues = true;
+    cfg.github.promoteSafeDrafts = false;
+    cfg.github.maxNewTasksPerScan = 10;
+    cfg.github.repos = [{ repo: REPO, localPath: repoDir, testCommand: "bun test", defaultBranch: "main" }];
+    const store = new AutoloopStore(dbPath);
+    const stopped = store.enqueueWorkItem({
+      dedupeKey: `gh:issue_impl:${REPO}#31`,
+      track: "github",
+      kind: "issue_implement",
+      source: "github",
+      repo: REPO,
+      targetRef: "issue#31",
+      title: "[Issue Implement] #31",
+      description: "stopped for owner",
+      payload: { issueNumber: 31, preferHide: true, hideMode: "mission_conductor" },
+      priority: 65,
+    }, 10).item;
+    store.finishWorkItem(stopped.id, "blocked", { summary: "stopped for owner boundary" }, 11);
+    let approved = false;
+    const gh = new GhAdapter(cfg, {
+      async exec(args) {
+        if (args[0] === "pr" && args[1] === "list") return { exitCode: 0, stderr: "", stdout: "[]" };
+        if (args[0] === "issue" && args[1] === "list") {
+          return {
+            exitCode: 0,
+            stderr: "",
+            stdout: JSON.stringify([{
+              number: 31,
+              title: "Needs implementation",
+              url: "https://github.com/acme/demo/issues/31",
+              updatedAt: "2026-12-19T00:00:00Z",
+              labels: approved ? [{ name: "owner-approved" }] : [{ name: "needs-owner" }],
+            }]),
+          };
+        }
+        if (args[0] === "issue" && args[1] === "view") {
+          return {
+            exitCode: 0,
+            stderr: "",
+            stdout: JSON.stringify({
+              number: 31,
+              title: "Needs implementation",
+              state: "OPEN",
+              url: "https://github.com/acme/demo/issues/31",
+              labels: [{ name: "owner-approved" }],
+            }),
+          };
+        }
+        if (args[0] === "api" || args[0] === "run") return { exitCode: 0, stderr: "", stdout: "[]" };
+        return { exitCode: 1, stderr: "unexpected", stdout: "" };
+      },
+    });
+    const hideCalls: string[] = [];
+    const hide = {
+      pickRegisteredCwd: () => repoDir,
+      hasOpenMissionForProject: () => ({ open: false, missionIds: [] }),
+      listLiveAgentNames: async () => ({ names: new Set<string>() }),
+      spawnAgent: async () => {
+        hideCalls.push("spawn");
+        return { ok: true, agentId: "h-approved" };
+      },
+    } as unknown as HideAdapter;
+    const hc = { runBg: async () => ({ ok: true, stdout: "", stderr: "" }) } as unknown as HcAdapter;
+    try {
+      await runGitHubScan(cfg, store, gh, 30, true);
+      approved = true;
+      await runGitHubScan(cfg, store, gh, 40, true);
+      const fresh = store.findByDedupeKey(`gh:issue_impl:${REPO}#31:approved`);
+      expect(fresh?.kind).toBe("issue_implement");
+      expect(fresh?.state).toBe("queued");
+      expect(fresh?.id).not.toBe(stopped.id);
+      const orch = new AutoloopOrchestrator({
+        config: cfg as AutoloopConfig,
+        store,
+        hc,
+        hide,
+        gh,
+        slack: {} as SlackReadAdapter,
+        health: {} as SystemdHealthAdapter,
+      });
+      const result = await orch.dispatchQueuedItems(true, 50);
+      expect(result.dispatched).toBe(1);
+      expect(hideCalls).toEqual(["spawn"]);
+      expect(store.getWorkItem(fresh!.id)?.state).toBe("running");
     } finally {
       store.close();
       rmSync(root, { recursive: true, force: true });

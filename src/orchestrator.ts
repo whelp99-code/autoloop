@@ -27,6 +27,8 @@ import {
   evaluatePrAutoMergeEligibility,
   findRepoConfig,
   INTEGRATION_SESSION_OWNER_HOLD,
+  isDeferredIssue,
+  ownerBoundaryCategory,
   prFixStartHold,
   probeGitHubChanges,
   runGitHubScan,
@@ -267,6 +269,48 @@ export class AutoloopOrchestrator {
       );
     }
     return true;
+  }
+
+  /** Re-read the issue immediately before Hide. Closed, held, or owner-boundary issues do not start. A failed lookup stays failed and is not dispatched again this tick. */
+  private async refuseIssueImplementBeforeStart(item: WorkItem, now: number): Promise<boolean> {
+    const issueNum = typeof item.payload.issueNumber === "number" ? item.payload.issueNumber : null;
+    if (!item.repo || issueNum == null) {
+      this.deps.store.finishWorkItem(item.id, "failed", { summary: "issue_implement refused: missing_target", nextRetryAt: now + 6 * 3600_000 }, now);
+      this.deps.store.audit("issue.implement_refused", item.id, { reason: "missing_target" }, now);
+      return true;
+    }
+    let viewed;
+    try {
+      viewed = await this.deps.gh.viewIssue(item.repo, issueNum);
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      this.deps.store.finishWorkItem(item.id, "failed", { summary: `issue_implement refused: lookup_failed:${reason}`, nextRetryAt: now + 6 * 3600_000 }, now);
+      this.deps.store.audit("issue.implement_refused", item.id, { repo: item.repo, issueNumber: issueNum, reason }, now);
+      return true;
+    }
+    if (viewed.status === "unknown") {
+      this.deps.store.finishWorkItem(item.id, "failed", { summary: "issue_implement refused: lookup_failed:unknown", nextRetryAt: now + 6 * 3600_000 }, now);
+      this.deps.store.audit("issue.implement_refused", item.id, { repo: item.repo, issueNumber: issueNum, reason: "unknown" }, now);
+      return true;
+    }
+    if (viewed.status === "closed") {
+      this.deps.store.finishWorkItem(item.id, "blocked", { summary: "issue_implement refused: issue_closed" }, now);
+      this.deps.store.audit("issue.implement_refused", item.id, { repo: item.repo, issueNumber: issueNum, reason: "issue_closed" }, now);
+      return true;
+    }
+    const labels = viewed.labels.map((label) => label.toLowerCase());
+    if (isDeferredIssue(viewed.title, labels)) {
+      this.deps.store.finishWorkItem(item.id, "blocked", { summary: "issue_implement refused: deferred_or_held" }, now);
+      this.deps.store.audit("issue.implement_refused", item.id, { repo: item.repo, issueNumber: issueNum, reason: "deferred_or_held" }, now);
+      return true;
+    }
+    const boundary = ownerBoundaryCategory(viewed.title, labels);
+    if (boundary) {
+      this.deps.store.finishWorkItem(item.id, "blocked", { summary: `issue_implement refused: owner_boundary:${boundary}` }, now);
+      this.deps.store.audit("issue.implement_refused", item.id, { repo: item.repo, issueNumber: issueNum, reason: boundary }, now);
+      return true;
+    }
+    return false;
   }
 
   private async prepareExecutionCwd(item: WorkItem): Promise<{
@@ -1118,6 +1162,9 @@ export class AutoloopOrchestrator {
       mkdirSync(receiptsDir, { recursive: true, mode: 0o700 });
 
       if (leased.kind === "pr_fix" && (await this.refusePrFixBeforeImplementation(leased, now))) {
+        continue;
+      }
+      if (leased.kind === "issue_implement" && (await this.refuseIssueImplementBeforeStart(leased, now))) {
         continue;
       }
 

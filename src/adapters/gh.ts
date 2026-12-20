@@ -964,6 +964,51 @@ export class GhAdapter {
     return { status: "unknown" };
   }
 
+  /** One issue. Unknown when gh fails, JSON is bad, or the number does not match. */
+  async viewIssue(
+    repo: string,
+    issueNumber: number,
+  ): Promise<
+    | { status: "open"; number: number; title: string; url: string; labels: string[] }
+    | { status: "closed"; number: number }
+    | { status: "unknown" }
+  > {
+    let res: { exitCode: number; stdout: string; stderr: string };
+    try {
+      res = await this.runner.exec([
+        "issue",
+        "view",
+        String(issueNumber),
+        "-R",
+        repo,
+        "--json",
+        "number,title,state,url,labels",
+      ]);
+    } catch {
+      return { status: "unknown" };
+    }
+    if (res.exitCode !== 0) return { status: "unknown" };
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(res.stdout);
+    } catch {
+      return { status: "unknown" };
+    }
+    if (!parsed || typeof parsed !== "object") return { status: "unknown" };
+    const row = parsed as { number?: unknown; title?: unknown; state?: unknown; url?: unknown; labels?: unknown };
+    if (row.number !== issueNumber) return { status: "unknown" };
+    const state = String(row.state ?? "").toUpperCase();
+    if (state === "CLOSED") return { status: "closed", number: issueNumber };
+    if (state !== "OPEN" || typeof row.title !== "string" || typeof row.url !== "string") return { status: "unknown" };
+    const labels = Array.isArray(row.labels)
+      ? row.labels.flatMap((label) => {
+          if (!label || typeof label !== "object" || typeof (label as { name?: unknown }).name !== "string") return [];
+          return [(label as { name: string }).name];
+        })
+      : [];
+    return { status: "open", number: issueNumber, title: row.title, url: row.url, labels };
+  }
+
   /** True when an open PR targets `branch`, false when the capped list is empty, null when the answer is uncertain. */
   async hasOpenPrForBranch(repo: string, branch: string): Promise<boolean | null> {
     let res: { exitCode: number; stdout: string; stderr: string };

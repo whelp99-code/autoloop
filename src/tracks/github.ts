@@ -246,6 +246,14 @@ export function retryableDedupeKey(
 }
 
 /** Close a pending `[대표 결정]` record once the owner approved (label) or put the item on hold. */
+function stopQueuedIssueImplements(store: AutoloopStore, repo: string, issueNumber: number, summary: string, now: number): void {
+  const targetRef = `issue#${issueNumber}`;
+  for (const item of store.listWorkItems({ track: "github", state: "queued", limit: 1000 })) {
+    if (item.repo !== repo || item.targetRef !== targetRef || item.kind !== "issue_implement") continue;
+    store.finishWorkItem(item.id, "blocked", { summary }, now);
+  }
+}
+
 function settleOwnerDecision(store: AutoloopStore, dedupeKey: string, outcome: "approved" | "hold", now: number): void {
   const pending = store.findByDedupeKey(dedupeKey);
   if (!pending || pending.state !== "blocked") return;
@@ -896,6 +904,7 @@ export async function runGitHubScan(
         const issueOwnerKey = `gh:issue_owner:${repoCfg.repo}#${issue.number}`;
         if (isDeferredIssue(issue.title, labels)) {
           settleOwnerDecision(store, issueOwnerKey, "hold", now);
+          stopQueuedIssueImplements(store, repoCfg.repo, issue.number, "Issue is deferred or held", now);
           continue;
         }
         const issueApproved = labels.includes(OWNER_APPROVED_LABEL);
@@ -917,6 +926,7 @@ export async function runGitHubScan(
             },
             now,
           );
+          stopQueuedIssueImplements(store, repoCfg.repo, issue.number, `Owner decision required (${boundary})`, now);
           continue;
         }
         if (isNonActionableIssueLabel(labels)) {

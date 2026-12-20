@@ -889,4 +889,70 @@ describe("github status report", () => {
     }
   });
 
+  test("stops a previously queued implement when the issue later needs an owner", async () => {
+    const { store } = openFixture();
+    const repoDir = mkdtempSync(join(tmpdir(), "al-gh-owner-later-"));
+    dirs.push(repoDir);
+    const cfg = loadConfig();
+    cfg.github.autoImplementIssues = true;
+    cfg.github.promoteSafeDrafts = false;
+    cfg.github.maxNewTasksPerScan = 10;
+    cfg.github.repos = [{ repo: "acme/demo", localPath: repoDir, defaultBranch: "main", testCommand: "bun test" }];
+    const queued = store.enqueueWorkItem({
+      dedupeKey: "gh:issue_impl:acme/demo#31",
+      track: "github",
+      kind: "issue_implement",
+      source: "github",
+      repo: "acme/demo",
+      targetRef: "issue#31",
+      title: "[Issue Implement] acme/demo #31",
+      description: "queued before the owner label",
+      payload: { issueNumber: 31, preferHide: true },
+      priority: 65,
+    }, 1_000).item;
+    const running = store.enqueueWorkItem({
+      dedupeKey: "gh:issue_impl:acme/demo#31:retry1",
+      track: "github",
+      kind: "issue_implement",
+      source: "github",
+      repo: "acme/demo",
+      targetRef: "issue#31",
+      title: "[Issue Implement] already running",
+      description: "must stay running",
+      payload: { issueNumber: 31 },
+      priority: 65,
+    }, 1_100).item;
+    store.markWorkItemRunning(running.id, "hide", 60, 1_200);
+    const gh = new GhAdapter(cfg, {
+      async exec(args) {
+        if (args[0] === "pr" && args[1] === "list") return { exitCode: 0, stderr: "", stdout: "[]" };
+        if (args[0] === "issue" && args[1] === "list") {
+          return {
+            exitCode: 0,
+            stderr: "",
+            stdout: JSON.stringify([{
+              number: 31,
+              title: "Needs implementation",
+              url: "https://github.com/acme/demo/issues/31",
+              updatedAt: "2026-12-19T00:00:00Z",
+              labels: [{ name: "needs-owner" }, { name: "status:in-progress" }],
+            }]),
+          };
+        }
+        if (args[0] === "api" || args[0] === "run") return { exitCode: 0, stderr: "", stdout: "[]" };
+        return { exitCode: 1, stderr: "unexpected", stdout: "" };
+      },
+    });
+    try {
+      await runGitHubScan(cfg, store, gh, 2_000, true);
+      expect(store.getWorkItem(queued.id)?.state).toBe("blocked");
+      expect(store.getWorkItem(running.id)?.state).toBe("running");
+      const items = store.listWorkItems({ track: "github", limit: 20 }).filter((item) => item.targetRef === "issue#31");
+      expect(items.filter((item) => item.kind === "owner_decision").map((item) => item.state)).toEqual(["blocked"]);
+      expect(items.filter((item) => item.kind === "issue_implement" && item.state === "queued")).toEqual([]);
+    } finally {
+      store.close();
+    }
+  });
+
 });
