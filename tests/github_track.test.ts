@@ -18,7 +18,8 @@ import {
   isDeferredIssue,
   isNonActionableIssueLabel,
   ownerBoundaryCategory,
-  prFixRefusalOutcome,
+  HELD_PREFIX,
+  prFixRefusal,
   rejudgeAction,
   retryableDedupeKey,
   runGitHubScan,
@@ -1605,9 +1606,13 @@ describe("Autonomous issue/PR routing with owner boundaries", () => {
 
 describe("review follow-ups", () => {
   test("a temporary worker inspect failure is retryable and a hold stays blocked", () => {
-    expect(prFixRefusalOutcome("pr_inspect_failed:down")).toBe("failed");
-    expect(prFixRefusalOutcome("pr_inspect_failed:missing_target")).toBe("blocked");
-    expect(prFixRefusalOutcome("blocked_integration_session_owner")).toBe("blocked");
+    const refusal = (hold: string) => {
+      const { outcome, summary } = prFixRefusal(hold);
+      return [outcome, summary.startsWith(HELD_PREFIX)];
+    };
+    expect(refusal("pr_inspect_failed:down")).toEqual(["failed", false]);
+    expect(refusal("pr_inspect_failed:missing_target")).toEqual(["blocked", false]);
+    expect(refusal("blocked_integration_session_owner")).toEqual(["blocked", true]);
   });
 
   test("a real AI block is kept when Codex review is unavailable", () => {

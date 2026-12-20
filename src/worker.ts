@@ -9,7 +9,7 @@ import { appendRawRecord, buildKnowledgeContextSnippet, truncateExcerpt } from "
 import { dependencyInstallCommand, pathWithRepoNode } from "./node-runtime.ts";
 import { buildWorkerSandboxEnv } from "./sandbox.ts";
 import { AutoloopStore } from "./store.ts";
-import { chunkPrDiff, detectPrHoldReason, evaluatePrAutoMergeEligibility, prFixRefusalOutcome, prFixStartHold } from "./tracks/github.ts";
+import { chunkPrDiff, detectPrHoldReason, evaluatePrAutoMergeEligibility, prFixRefusal, prFixStartHold } from "./tracks/github.ts";
 
 interface CliArgs {
   itemId: string;
@@ -347,8 +347,7 @@ async function runWorker(): Promise<number> {
         }
         if (startHold) {
           prFixRefused = true;
-          outcome = prFixRefusalOutcome(startHold);
-          summary = `pr_fix refused before implementation: ${startHold}`;
+          ({ outcome, summary } = prFixRefusal(startHold));
           details.prFixRefusalOutcome = outcome;
           details.prFixStartHold = startHold;
           sections.push(

@@ -1077,7 +1077,7 @@ describe("github status report", () => {
         openEvidence: {
           "acme/new": { prs: { underCap: true, numbers: [7] } },
           "acme/old": { prs: { underCap: true, numbers: [] } },
-          "acme/capped": { prs: { underCap: false, numbers: [9] } },
+          "acme/capped": { prs: { underCap: false, numbers: [] } },
         },
       }, 500);
       store.setCursor("github:last_scan", {
@@ -1096,7 +1096,7 @@ describe("github status report", () => {
       expect(closeOf("acme/new", "pr#7")).toBe("미확인");
       expect(closeOf("acme/old", "pr#8")).toBe("종료확인");
       expect(closeOf("acme/capped", "pr#9")).toBe("미확인");
-      expect(closeOf("acme/capped", "pr#10")).toBe("종료확인");
+      expect(closeOf("acme/capped", "pr#10")).toBe("미확인");
     } finally {
       store.close();
     }

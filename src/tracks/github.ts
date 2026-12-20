@@ -41,10 +41,12 @@ export function prFixStartHold(readiness: PrMergeReadiness): string | null {
   return detectPrHoldReason(readiness);
 }
 
-/** A failed inspection can be retried. A real hold, or a missing target, stays blocked. */
-export function prFixRefusalOutcome(startHold: string): "failed" | "blocked" {
-  if (startHold.startsWith("pr_inspect_failed:") && !startHold.endsWith(":missing_target")) return "failed";
-  return "blocked";
+/** A failed inspection is retried, a hold waits for its release, and a missing target stays blocked. */
+export function prFixRefusal(startHold: string): { outcome: "failed" | "blocked"; summary: string } {
+  const summary = `pr_fix refused before implementation: ${startHold}`;
+  if (startHold === "pr_inspect_failed:missing_target") return { outcome: "blocked", summary };
+  if (startHold.startsWith("pr_inspect_failed:")) return { outcome: "failed", summary };
+  return { outcome: "blocked", summary: `${HELD_PREFIX}${summary}` };
 }
 
 /** Detect explicit draft/test titles, label holds, delegation markers, or explicit do-not-merge notices in PR metadata. */
@@ -547,7 +549,7 @@ export async function runGitHubScan(
       const prNumbers = prRes.items.map((pr) => pr.number);
       openEvidence[repoCfg.repo] = {
         ...openEvidence[repoCfg.repo],
-        prs: prRes.items.length < 20 ? { underCap: true, numbers: prNumbers } : { underCap: false, numbers: prNumbers },
+        prs: prRes.items.length < 20 ? { underCap: true, numbers: prNumbers } : { underCap: false, numbers: [] },
       };
       if (prRes.items.length < 20) {
         settleClosedTargets(store, repoCfg.repo, "pr#", new Set(prNumbers), now);
@@ -921,7 +923,7 @@ export async function runGitHubScan(
         ...openEvidence[repoCfg.repo],
         issues: issuesRes.items.length < 100
           ? { underCap: true, numbers: issueNumbers }
-          : { underCap: false, numbers: issueNumbers },
+          : { underCap: false, numbers: [] },
       };
       if (issuesRes.items.length < 100) {
         settleClosedTargets(store, repoCfg.repo, "issue#", new Set(issueNumbers), now);

@@ -974,7 +974,7 @@ describe("integration-session owner hold", () => {
     });
     try {
       const result = await (orch as unknown as {
-        maybeAutoMergeVerifiedPr: (params: unknown) => Promise<{ action: string; summary: string }>;
+        maybeAutoMergeVerifiedPr: (params: unknown) => Promise<{ action: string; outcome: string; summary: string }>;
       }).maybeAutoMergeVerifiedPr({
         run: { runId: "run_timeout", backend: "hc", status: "succeeded" },
         item,
@@ -985,6 +985,7 @@ describe("integration-session owner hold", () => {
         now: 50,
       });
       expect(result.action).not.toBe("merged");
+      expect(result.outcome).toBe("failed");
       expect(result.summary).toContain("ai_review_blocked");
       expect(store.getCursor(`gh:ai_block:${REPO}#7`)).toBeNull();
     } finally {

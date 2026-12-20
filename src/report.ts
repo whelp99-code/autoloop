@@ -106,10 +106,8 @@ function confirmedOpenAbsence(store: AutoloopStore): OpenAbsence {
       for (const kind of ["prs", "issues"] as const) {
         const row = kinds?.[kind];
         if (!row || !Array.isArray(row.numbers)) continue;
-        const open = row.numbers.filter((n) => Number.isInteger(n));
-        // A capped list proves its own numbers are open but says nothing about the ones it left out.
-        if (row.underCap === true) slot[kind] = new Set(open);
-        else for (const n of open) slot[kind]?.add(n);
+        // A capped list leaves targets out, so nothing missing from an older list can be called closed any more.
+        slot[kind] = row.underCap === true ? new Set(row.numbers.filter((n) => Number.isInteger(n))) : undefined;
       }
       out.set(repo, slot);
     }

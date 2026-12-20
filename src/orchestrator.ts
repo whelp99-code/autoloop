@@ -653,11 +653,11 @@ export class AutoloopOrchestrator {
           summary: `Hide fix pushed commit ${readiness.headRefOid.slice(0, 8)}; scheduled independent pr_inspect gate`,
         };
       }
-      if (
+      // The reviewer itself failed: no finding to fix and no pass, so this run counts as failed and is retried after the cooldown.
+      const reviewerFailed =
         decision.reason === "ai_review_blocked" &&
-        readiness.headRefOid &&
-        !/unparseable|ai reviewer failed|timed out after|exit 124/i.test(aiReviewReason ?? "")
-      ) {
+        /unparseable|ai reviewer failed|timed out after|exit 124/i.test(aiReviewReason ?? "");
+      if (decision.reason === "ai_review_blocked" && readiness.headRefOid && !reviewerFailed) {
         this.deps.store.setCursor(
           `gh:ai_block:${item.repo}#${prNum}`,
           { headRefOid: readiness.headRefOid, reason: aiReviewReason ?? "ai_review_blocked" },
@@ -685,7 +685,7 @@ export class AutoloopOrchestrator {
       );
       return {
         action: "held",
-        outcome: "completed",
+        outcome: reviewerFailed ? "failed" : "completed",
         summary: `${summary} | Auto-merge held (${decision.reason})`,
       };
     }
