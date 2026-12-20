@@ -3,13 +3,13 @@ import { dirname, join } from "node:path";
 import { GhAdapter, type PrMergeReadiness } from "./adapters/gh.ts";
 import { HcAdapter } from "./adapters/hc.ts";
 import { redactHideSecrets } from "./adapters/hide.ts";
-import { runAiCliPrompt, stripOmoBalanceBanner } from "./ai.ts";
+import { boundedAiReviewTimeoutMs, runAiCliPrompt, stripOmoBalanceBanner } from "./ai.ts";
 import { loadConfig } from "./config.ts";
 import { appendRawRecord, buildKnowledgeContextSnippet, truncateExcerpt } from "./knowledge.ts";
 import { dependencyInstallCommand, pathWithRepoNode } from "./node-runtime.ts";
 import { buildWorkerSandboxEnv } from "./sandbox.ts";
 import { AutoloopStore } from "./store.ts";
-import { chunkPrDiff, detectPrHoldReason, evaluatePrAutoMergeEligibility } from "./tracks/github.ts";
+import { chunkPrDiff, detectPrHoldReason, evaluatePrAutoMergeEligibility, prFixRefusal, prFixStartHold } from "./tracks/github.ts";
 
 interface CliArgs {
   itemId: string;
@@ -333,8 +333,34 @@ async function runWorker(): Promise<number> {
         details.url = url;
       }
 
+      let prFixRefused = false;
+      if (item.kind === "pr_fix") {
+        let startHold: string;
+        if (!(prNum && repo)) {
+          startHold = "pr_inspect_failed:missing_target";
+        } else {
+          try {
+            startHold = prFixStartHold(await new GhAdapter(config).inspectPrMergeReadiness(repo, prNum)) ?? "";
+          } catch (err) {
+            startHold = `pr_inspect_failed:${err instanceof Error ? err.message : String(err)}`;
+          }
+        }
+        if (startHold) {
+          prFixRefused = true;
+          ({ outcome, summary } = prFixRefusal(startHold));
+          details.prFixRefusalOutcome = outcome;
+          details.prFixStartHold = startHold;
+          sections.push(
+            "## PR Fix Start Gate",
+            `- Refused: \`${startHold}\``,
+            "- Inspection failed or a hold is present. Hide/HC implementation and local writes were not started.",
+            "",
+          );
+        }
+      }
+
       const guardedLocalCheck =
-        Boolean(testCmd) && (item.kind === "pr_promote" || item.kind === "pr_inspect" || item.kind === "pr_fix");
+        Boolean(testCmd) && !prFixRefused && (item.kind === "pr_promote" || item.kind === "pr_inspect" || item.kind === "pr_fix");
       let checkoutHeadSha: string | null = null;
       if (guardedLocalCheck && existsSync(join(cwd, ".git"))) {
         const head = await execShell("git rev-parse HEAD", cwd, 10_000);
@@ -344,7 +370,7 @@ async function runWorker(): Promise<number> {
       const checkoutMismatch = guardedLocalCheck && existsSync(join(cwd, ".git")) && checkoutHeadSha !== item.headSha;
 
       const installCmd =
-        !checkoutMismatch && testCmd && existsSync(join(cwd, ".git")) ? dependencyInstallCommand(cwd) : null;
+        !prFixRefused && !checkoutMismatch && testCmd && existsSync(join(cwd, ".git")) ? dependencyInstallCommand(cwd) : null;
       let installFailed = false;
       if (installCmd) {
         const inst = await execShell(installCmd, cwd, 600_000);
@@ -361,7 +387,9 @@ async function runWorker(): Promise<number> {
         );
       }
 
-      if (checkoutMismatch) {
+      if (prFixRefused) {
+        // summary already records the start-gate refusal; do not install, test, or promote.
+      } else if (checkoutMismatch) {
         outcome = "blocked";
         details.headCheck = "checkout_head_mismatch";
         summary = `Skipped local verification: checkout HEAD mismatch on ${item.repo ?? ""} ${item.targetRef ?? ""}`;
@@ -433,7 +461,14 @@ async function runWorker(): Promise<number> {
         sections.push("## Draft Promotion", `- ${summary}`, "");
       }
 
-      if (prNum && repo && config.github.autoMerge && outcome !== "failed" && item.kind !== "pr_promote") {
+      if (
+        prNum &&
+        repo &&
+        config.github.autoMerge &&
+        outcome !== "failed" &&
+        !prFixRefused &&
+        item.kind !== "pr_promote"
+      ) {
         const gh = new GhAdapter(config);
         const readiness = await gh.inspectPrMergeReadiness(repo, prNum);
         const preGate = evaluatePrAutoMergeEligibility(readiness, {
@@ -441,6 +476,7 @@ async function runWorker(): Promise<number> {
           hasLocalTestCommand: Boolean(testCmd),
           localVerifyPassed: typeof details.localVerifyPassed === "boolean" ? details.localVerifyPassed : null,
           aiReviewRequired: false,
+          deferIndependentReview: true,
         });
         details.mergeReadinessOk = readiness.ok;
         details.mergeStateStatus = readiness.mergeStateStatus;
@@ -497,15 +533,22 @@ async function runWorker(): Promise<number> {
               `PR Code Diff:\n${chunk.text.trim() || "(no non-lock code diff)"}`,
               'Respond IMMEDIATELY with ONLY:\n{"verdict":"PASS"|"BLOCK","reason":"concise 1-sentence reason"}\nAUTOLOOP_VERIFY: PASS|BLOCK',
             ].join("\n\n");
+            const reviewTimeoutMs = boundedAiReviewTimeoutMs(config.hub.aiStepTimeoutSeconds);
             const aiRes = await runAiCliPrompt(config.hub.plannerBin, reviewPrompt, config.workspaceRoot, {
               allowTools: false,
-              timeoutMs: 90_000,
+              timeoutMs: reviewTimeoutMs,
             });
             const chunkOut = sanitizeWorkerOutput(aiRes.stdout);
             outputs.push(chunkOut.slice(-1500) || sanitizeWorkerOutput(aiRes.stderr).slice(-800));
             const chunkVerdict = aiRes.ok
               ? parseAiReviewVerdict(chunkOut)
-              : { verdict: "BLOCK" as const, reason: `AI reviewer failed (exit ${aiRes.exitCode})` };
+              : {
+                  verdict: "BLOCK" as const,
+                  reason:
+                    aiRes.exitCode === 124
+                      ? `AI reviewer failed: timed out after ${reviewTimeoutMs}ms (exit 124)`
+                      : `AI reviewer failed (exit ${aiRes.exitCode})`,
+                };
             verdicts.push(
               chunks.length > 1 ? { ...chunkVerdict, reason: `chunk ${index + 1}/${chunks.length}: ${chunkVerdict.reason}` } : chunkVerdict,
             );
@@ -636,4 +679,4 @@ async function runWorker(): Promise<number> {
   }
 }
 
-process.exit(await runWorker());
+if (import.meta.main) process.exit(await runWorker());

@@ -2,8 +2,8 @@
 
 이 문서는 **1번 방식(Hide + Doriterm/`hc` 병렬 브릿지)**을 24시간 실제로 운영하면서 발견·누적되는 불편점, 구조적 한계, 우회 방식, 그리고 **2번 방식(두 앱 통합 신규 앱)** 개발 시 반드시 해결해야 할 요구사항을 자동 동기화합니다.
 
-- 마지막 동기화(KST): `2026-12-13 19:27:08 KST`
-- 총 등록 항목: **17건** (SQLite `improvement_gaps` 테이블과 자동 동기화)
+- 마지막 동기화(KST): `2026-12-20 06:42:18 KST`
+- 총 등록 항목: **21건** (SQLite `improvement_gaps` 테이블과 자동 동기화)
 
 | ID | 상태 | 심각도 | 분류 | 제목 | 발생 횟수 |
 | --- | --- | --- | --- | --- | ---: |
@@ -16,14 +16,18 @@
 | `GAP-007` | `mitigated` | `low` | `hide` | Inconsistent `--json` flag support across Hide subcommands | 1 |
 | `GAP-008` | `verified` | `high` | `hide` | `hide access request` fails (`hide_unavailable`) when tool `HOME` matches `hided`'s `HOME` | 3 |
 | `GAP-009` | `mitigated` | `medium` | `bridge` | Ovis (`herdr-web-ui` / `herdr` 0.9.5) bot guards are hardcoded to legacy `herdr` pane IDs | 1 |
-| `GAP-010` | `open` | `high` | `hc` | herdr-core (`hc`) socket unreachable during tick | 42 |
+| `GAP-010` | `open` | `high` | `hc` | herdr-core (`hc`) socket unreachable during tick | 74 |
 | `GAP-011` | `mitigated` | `medium` | `hide` | `hide memory search/add` rejects authenticated `Act` external tools with `access_needs_agent` | 1 |
 | `GAP-012` | `open` | `medium` | `hide` | Hide spawn declined (agent.start failed: agent_name_taken: another pane runs an agent under its name); fell back to hc | 1 |
 | `GAP-013` | `open` | `medium` | `hide` | Hide spawn declined (spawn_repo_required); fell back to hc | 2 |
-| `GAP-014` | `mitigated` | `high` | `hide` | Hide `hide mission create` requires active UI renderer (`clients > 0`) | 22 |
-| `GAP-015` | `open` | `medium` | `hide` | Hide spawn declined (native_identity_unavailable); fell back to hc | 2 |
+| `GAP-014` | `mitigated` | `high` | `hide` | Hide `hide mission create` requires active UI renderer (`clients > 0`) | 32 |
+| `GAP-015` | `open` | `medium` | `hide` | Hide spawn declined (native_identity_unavailable); fell back to hc | 3 |
 | `GAP-016` | `open` | `medium` | `hide` | Hide spawn declined (agent_trust_failed: Codex's trust of /home/jm/autoloop/state/worktrees/wl_c7ef08f5-cf1--410 could not be recorded (/home/jm/hide-trial/home/.codex/config.toml could not be written: Codex it did not answer in time: codex app-server did not answer initialize in time and was stopped)); fell back to hc | 1 |
-| `GAP-017` | `open` | `high` | `hide` | hided daemon unreachable during autoloop tick | 3 |
+| `GAP-017` | `open` | `high` | `hide` | hided daemon unreachable during autoloop tick | 14 |
+| `GAP-018` | `open` | `medium` | `hide` | Hide spawn declined (delivery_timeout_spawn_spawn-563_could_n); fell back to hc | 1 |
+| `GAP-019` | `open` | `medium` | `hide` | Hide spawn declined (delivery_timeout); fell back to hc | 1 |
+| `GAP-020` | `open` | `medium` | `hide` | Hide spawn declined (exit_143); fell back to hc | 1 |
+| `GAP-021` | `open` | `medium` | `hide` | Hide spawn declined (spawn_busy); fell back to hc | 10 |
 
 ---
 
@@ -91,7 +95,7 @@
 - **Option 2 Requirement (신규 통합 앱 필수 반영)**: Migrate legacy bot supervisors onto unified `herdr-core` session identities instead of UI pane coordinates.
 
 ## GAP-010: herdr-core (`hc`) socket unreachable during tick
-- **Key**: `runtime-hc-core-unreachable` · **Category**: `hc` · **Severity**: `high` · **Status**: `open` · **Occurrences**: 42
+- **Key**: `runtime-hc-core-unreachable` · **Category**: `hc` · **Severity**: `high` · **Status**: `open` · **Occurrences**: 74
 - **Observed Symptom**: UNIX socket hello check against `herdr-core` failed
 - **Root Cause**: `doriface-host` / `herdr-core` exited or socket path missing
 - **Option 1 Workaround (현재 적용)**: Track 3 restarts `doriface-host.service` within bounded budget and requeues pending leases.
@@ -119,17 +123,17 @@
 - **Option 2 Requirement (신규 통합 앱 필수 반영)**: Unified worker spawn API across UI and headless queues.
 
 ## GAP-014: Hide `hide mission create` requires active UI renderer (`clients > 0`)
-- **Key**: `hide-mission-requires-ui-renderer` · **Category**: `hide` · **Severity**: `high` · **Status**: `mitigated` · **Occurrences**: 22
+- **Key**: `hide-mission-requires-ui-renderer` · **Category**: `hide` · **Severity**: `high` · **Status**: `mitigated` · **Occurrences**: 32
 - **Observed Symptom**: Agent inside Hide pane received `mission_projects_loading` / `renderer_unavailable` while `clients 0`.
 - **Root Cause**: Hide desktop/renderer project loader couples `hide mission` commands to an active UI window client.
 - **Option 1 Workaround (현재 적용)**: Conductor brief seamlessly switches to Direct Hide-Pane PR Fix Mode when `mission_projects_loading` or `renderer_unavailable` occurs.
 - **Option 2 Requirement (신규 통합 앱 필수 반영)**: Decouple mission creation & project loading from Electron/browser renderer presence so headless 24h missions run at `clients 0`.
 
 ## GAP-015: Hide spawn declined (native_identity_unavailable); fell back to hc
-- **Key**: `hide-spawn-fallback-native_identity_unavailable` · **Category**: `hide` · **Severity**: `medium` · **Status**: `open` · **Occurrences**: 2
+- **Key**: `hide-spawn-fallback-native_identity_unavailable` · **Category**: `hide` · **Severity**: `medium` · **Status**: `open` · **Occurrences**: 3
 - **Observed Symptom**: hide agent spawn returned ok=false (native_identity_unavailable)
-- **Root Cause**: Hide external-tool spawn refusal or unregistered checkout
-- **Option 1 Workaround (현재 적용)**: Orchestrator fell back automatically to `hc` (`herdr-core`) worker terminal.
+- **Root Cause**: Hide external-tool spawn refusal or transient Codex/worktree trust failure
+- **Option 1 Workaround (현재 적용)**: Orchestrator fell back automatically to `hc` (`herdr-core`) worker terminal (or deferred retry for Hide-only issue_implement).
 - **Option 2 Requirement (신규 통합 앱 필수 반영)**: Unified worker spawn API across UI and headless queues.
 
 ## GAP-016: Hide spawn declined (agent_trust_failed: Codex's trust of /home/jm/autoloop/state/worktrees/wl_c7ef08f5-cf1--410 could not be recorded (/home/jm/hide-trial/home/.codex/config.toml could not be written: Codex it did not answer in time: codex app-server did not answer initialize in time and was stopped)); fell back to hc
@@ -140,8 +144,36 @@
 - **Option 2 Requirement (신규 통합 앱 필수 반영)**: Unified worker spawn API across UI and headless queues.
 
 ## GAP-017: hided daemon unreachable during autoloop tick
-- **Key**: `runtime-hided-down` · **Category**: `hide` · **Severity**: `high` · **Status**: `open` · **Occurrences**: 3
+- **Key**: `runtime-hided-down` · **Category**: `hide` · **Severity**: `high` · **Status**: `open` · **Occurrences**: 14
 - **Observed Symptom**: hided stopped or unreachable (hided not running)
 - **Root Cause**: Hide daemon exited or failed health check
 - **Option 1 Workaround (현재 적용)**: Track 3 attempts bounded systemd recovery; autoloop continues running workers via `hc`.
 - **Option 2 Requirement (신규 통합 앱 필수 반영)**: Unified supervisor keeps UI and worker plane in a single supervised core daemon.
+
+## GAP-018: Hide spawn declined (delivery_timeout_spawn_spawn-563_could_n); fell back to hc
+- **Key**: `hide-spawn-fallback-delivery_timeout_spawn_spawn-563_could_n` · **Category**: `hide` · **Severity**: `medium` · **Status**: `open` · **Occurrences**: 1
+- **Observed Symptom**: hide agent spawn returned ok=false (delivery_timeout: spawn spawn-563 could not name pane h4W:p1: delivery_timeout)
+- **Root Cause**: Hide external-tool spawn refusal or transient Codex/worktree trust failure
+- **Option 1 Workaround (현재 적용)**: Orchestrator fell back automatically to `hc` (`herdr-core`) worker terminal (or deferred retry for Hide-only issue_implement).
+- **Option 2 Requirement (신규 통합 앱 필수 반영)**: Unified worker spawn API across UI and headless queues.
+
+## GAP-019: Hide spawn declined (delivery_timeout); fell back to hc
+- **Key**: `hide-spawn-fallback-delivery_timeout` · **Category**: `hide` · **Severity**: `medium` · **Status**: `open` · **Occurrences**: 1
+- **Observed Symptom**: hide agent spawn returned ok=false (delivery_timeout)
+- **Root Cause**: Hide external-tool spawn refusal or transient Codex/worktree trust failure
+- **Option 1 Workaround (현재 적용)**: Orchestrator fell back automatically to `hc` (`herdr-core`) worker terminal (or deferred retry for Hide-only issue_implement).
+- **Option 2 Requirement (신규 통합 앱 필수 반영)**: Unified worker spawn API across UI and headless queues.
+
+## GAP-020: Hide spawn declined (exit_143); fell back to hc
+- **Key**: `hide-spawn-fallback-exit_143` · **Category**: `hide` · **Severity**: `medium` · **Status**: `open` · **Occurrences**: 1
+- **Observed Symptom**: hide agent spawn returned ok=false (exit_143)
+- **Root Cause**: Hide external-tool spawn refusal or transient Codex/worktree trust failure
+- **Option 1 Workaround (현재 적용)**: Orchestrator fell back automatically to `hc` (`herdr-core`) worker terminal (or deferred retry for Hide-only issue_implement).
+- **Option 2 Requirement (신규 통합 앱 필수 반영)**: Unified worker spawn API across UI and headless queues.
+
+## GAP-021: Hide spawn declined (spawn_busy); fell back to hc
+- **Key**: `hide-spawn-fallback-spawn_busy` · **Category**: `hide` · **Severity**: `medium` · **Status**: `open` · **Occurrences**: 10
+- **Observed Symptom**: hide agent spawn returned ok=false (spawn_busy)
+- **Root Cause**: Hide external-tool spawn refusal or transient Codex/worktree trust failure
+- **Option 1 Workaround (현재 적용)**: Orchestrator fell back automatically to `hc` (`herdr-core`) worker terminal (or deferred retry for Hide-only issue_implement).
+- **Option 2 Requirement (신규 통합 앱 필수 반영)**: Unified worker spawn API across UI and headless queues.

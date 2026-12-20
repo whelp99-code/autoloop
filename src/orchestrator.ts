@@ -23,7 +23,20 @@ import { runDbMaintenance, runStateRetention } from "./retention.ts";
 import { pruneStaleWorktrees } from "./worktree-gc.ts";
 import type { AutoloopStore } from "./store.ts";
 import { runBacklogScan } from "./tracks/backlog.ts";
-import { evaluatePrAutoMergeEligibility, findRepoConfig, probeGitHubChanges, runGitHubScan } from "./tracks/github.ts";
+import {
+  evaluatePrAutoMergeEligibility,
+  explicitPrNumbers,
+  findRepoConfig,
+  HELD_PREFIX,
+  INTEGRATION_SESSION_OWNER_HOLD,
+  isDeferredIssue,
+  isNonActionableIssueLabel,
+  issueBranchName,
+  ownerBoundaryCategory,
+  prFixStartHold,
+  probeGitHubChanges,
+  runGitHubScan,
+} from "./tracks/github.ts";
 import { synthesizeCompletedGoals } from "./tracks/goal.ts";
 import { runHealthSweep } from "./tracks/health.ts";
 import type { AutoloopConfig, ExecutionBackend, RepoConfig, TickSummary, WorkItem, WorkRun } from "./types.ts";
@@ -204,6 +217,130 @@ export class AutoloopOrchestrator {
   private scanTail: Promise<void> = Promise.resolve();
 
   constructor(private readonly deps: OrchestratorDeps) {}
+
+  /** Re-read the PR immediately before Hide/HC. A failed inspect or a hold means do not start implementation. */
+  private async refusePrFixBeforeImplementation(item: WorkItem, now: number): Promise<boolean> {
+    const prNum = typeof item.payload.prNumber === "number" ? item.payload.prNumber : null;
+    const cooldownMs = (this.deps.config.github.failedRetryCooldownHours ?? 6) * 3600_000;
+    const refuseTemporary = (reason: string): boolean => {
+      this.deps.store.finishWorkItem(
+        item.id,
+        "failed",
+        { summary: `pr_fix refused before Hide/HC: ${reason}`, nextRetryAt: now + cooldownMs },
+        now,
+      );
+      this.deps.store.audit("pr.fix_refused", item.id, { repo: item.repo, prNumber: prNum, reason }, now);
+      return true;
+    };
+    if (!item.repo || prNum == null) {
+      const reason = "pr_inspect_failed:missing_target";
+      this.deps.store.finishWorkItem(item.id, "blocked", { summary: `pr_fix refused before Hide/HC: ${reason}` }, now);
+      this.deps.store.audit("pr.fix_refused", item.id, { reason }, now);
+      return true;
+    }
+    let readiness;
+    try {
+      readiness = await this.deps.gh.inspectPrMergeReadiness(item.repo, prNum);
+    } catch (err) {
+      return refuseTemporary(`pr_inspect_failed:${err instanceof Error ? err.message : String(err)}`);
+    }
+    if (!readiness.ok) return refuseTemporary(prFixStartHold(readiness) ?? "pr_inspect_failed:unknown");
+    const reason = prFixStartHold(readiness);
+    if (!reason) return false;
+    this.deps.store.finishWorkItem(item.id, "blocked", { summary: `${HELD_PREFIX}pr_fix refused before Hide/HC: ${reason}` }, now);
+    this.deps.store.audit("pr.fix_refused", item.id, { repo: item.repo, prNumber: prNum, reason }, now);
+    if (readiness.ok && reason === INTEGRATION_SESSION_OWNER_HOLD) {
+      const head = readiness.headRefOid || item.headSha || "unknown";
+      this.deps.store.enqueueWorkItem(
+        {
+          dedupeKey: `gh:pr_inspect:${item.repo}#${prNum}:${head.slice(0, 12)}:integration-session`,
+          track: "github",
+          kind: "pr_inspect",
+          source: "github",
+          repo: item.repo,
+          targetRef: `pr#${prNum}`,
+          headSha: readiness.headRefOid || item.headSha,
+          title: `[PR Inspect] ${item.repo} #${prNum}: ${readiness.title.slice(0, 80)}`,
+          description: [
+            `PR: ${readiness.url}`,
+            `Explicit Hold Marker Detected: ${reason} (read-only hold)`,
+            "Integration-session owner: read-only inspect only. Do not fix, mark ready, or merge.",
+          ].join("\n"),
+          payload: {
+            url: readiness.url,
+            prNumber: prNum,
+            headRefName: readiness.headRefName,
+            baseRefName: readiness.baseRefName,
+            headRefOid: readiness.headRefOid,
+            localPath: item.payload.localPath ?? null,
+            testCommand: item.payload.testCommand ?? "",
+            preferHide: false,
+          },
+          priority: 55,
+        },
+        now,
+      );
+    }
+    return true;
+  }
+
+  /** Re-read the issue immediately before Hide. Closed, held, blocked, owner-boundary or already merged issues do not start. A failed lookup stays failed and is not dispatched again this tick. */
+  private async refuseIssueImplementBeforeStart(item: WorkItem, now: number): Promise<boolean> {
+    const issueNum = typeof item.payload.issueNumber === "number" ? item.payload.issueNumber : null;
+    if (!item.repo || issueNum == null) {
+      this.deps.store.finishWorkItem(item.id, "failed", { summary: "issue_implement refused: missing_target", nextRetryAt: now + 6 * 3600_000 }, now);
+      this.deps.store.audit("issue.implement_refused", item.id, { reason: "missing_target" }, now);
+      return true;
+    }
+    let viewed;
+    try {
+      viewed = await this.deps.gh.viewIssue(item.repo, issueNum);
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      this.deps.store.finishWorkItem(item.id, "failed", { summary: `issue_implement refused: lookup_failed:${reason}`, nextRetryAt: now + 6 * 3600_000 }, now);
+      this.deps.store.audit("issue.implement_refused", item.id, { repo: item.repo, issueNumber: issueNum, reason }, now);
+      return true;
+    }
+    if (viewed.status === "unknown") {
+      this.deps.store.finishWorkItem(item.id, "failed", { summary: "issue_implement refused: lookup_failed:unknown", nextRetryAt: now + 6 * 3600_000 }, now);
+      this.deps.store.audit("issue.implement_refused", item.id, { repo: item.repo, issueNumber: issueNum, reason: "unknown" }, now);
+      return true;
+    }
+    if (viewed.status === "closed") {
+      this.deps.store.finishWorkItem(item.id, "blocked", { summary: "issue_implement refused: issue_closed" }, now);
+      this.deps.store.audit("issue.implement_refused", item.id, { repo: item.repo, issueNumber: issueNum, reason: "issue_closed" }, now);
+      return true;
+    }
+    const labels = viewed.labels.map((label) => label.toLowerCase());
+    if (isDeferredIssue(viewed.title, labels)) {
+      this.deps.store.finishWorkItem(item.id, "blocked", { summary: `${HELD_PREFIX}issue_implement refused: deferred_or_held` }, now);
+      this.deps.store.audit("issue.implement_refused", item.id, { repo: item.repo, issueNumber: issueNum, reason: "deferred_or_held" }, now);
+      return true;
+    }
+    const boundary = ownerBoundaryCategory(viewed.title, labels);
+    if (boundary) {
+      this.deps.store.finishWorkItem(item.id, "blocked", { summary: `issue_implement refused: owner_boundary:${boundary}` }, now);
+      this.deps.store.audit("issue.implement_refused", item.id, { repo: item.repo, issueNumber: issueNum, reason: boundary }, now);
+      return true;
+    }
+    if (isNonActionableIssueLabel(labels) || explicitPrNumbers(viewed.title).length > 0) {
+      this.deps.store.finishWorkItem(item.id, "blocked", { summary: `${HELD_PREFIX}issue_implement refused: not_actionable` }, now);
+      this.deps.store.audit("issue.implement_refused", item.id, { repo: item.repo, issueNumber: issueNum, reason: "not_actionable" }, now);
+      return true;
+    }
+    const merged = await this.deps.gh.findMergedPrForBranch(item.repo, issueBranchName(issueNum));
+    if (merged.status === "unknown") {
+      this.deps.store.finishWorkItem(item.id, "failed", { summary: "issue_implement refused: lookup_failed:merged_pr", nextRetryAt: now + 6 * 3600_000 }, now);
+      this.deps.store.audit("issue.implement_refused", item.id, { repo: item.repo, issueNumber: issueNum, reason: "merged_pr_unknown" }, now);
+      return true;
+    }
+    if (merged.status === "merged") {
+      this.deps.store.finishWorkItem(item.id, "blocked", { summary: `issue_implement refused: already_merged:PR #${merged.number}` }, now);
+      this.deps.store.audit("issue.implement_refused", item.id, { repo: item.repo, issueNumber: issueNum, reason: "already_merged" }, now);
+      return true;
+    }
+    return false;
+  }
 
   private async prepareExecutionCwd(item: WorkItem): Promise<{
     cwd: string;
@@ -516,11 +653,11 @@ export class AutoloopOrchestrator {
           summary: `Hide fix pushed commit ${readiness.headRefOid.slice(0, 8)}; scheduled independent pr_inspect gate`,
         };
       }
-      if (
+      // The reviewer itself failed: no finding to fix and no pass, so this run counts as failed and is retried after the cooldown.
+      const reviewerFailed =
         decision.reason === "ai_review_blocked" &&
-        readiness.headRefOid &&
-        !/unparseable|ai reviewer failed/i.test(aiReviewReason ?? "")
-      ) {
+        /unparseable|ai reviewer failed|timed out after|exit 124/i.test(aiReviewReason ?? "");
+      if (decision.reason === "ai_review_blocked" && readiness.headRefOid && !reviewerFailed) {
         this.deps.store.setCursor(
           `gh:ai_block:${item.repo}#${prNum}`,
           { headRefOid: readiness.headRefOid, reason: aiReviewReason ?? "ai_review_blocked" },
@@ -548,7 +685,7 @@ export class AutoloopOrchestrator {
       );
       return {
         action: "held",
-        outcome: "completed",
+        outcome: reviewerFailed ? "failed" : "completed",
         summary: `${summary} | Auto-merge held (${decision.reason})`,
       };
     }
@@ -1052,6 +1189,13 @@ export class AutoloopOrchestrator {
 
       const receiptsDir = join(this.deps.config.stateDir, "receipts");
       mkdirSync(receiptsDir, { recursive: true, mode: 0o700 });
+
+      if (leased.kind === "pr_fix" && (await this.refusePrFixBeforeImplementation(leased, now))) {
+        continue;
+      }
+      if (leased.kind === "issue_implement" && (await this.refuseIssueImplementBeforeStart(leased, now))) {
+        continue;
+      }
 
       const runId = `run_${crypto.randomUUID().slice(0, 12)}`;
       const receiptJsonPath = join(receiptsDir, `${leased.id}-${runId}.json`);

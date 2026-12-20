@@ -21,7 +21,35 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-/** Detect explicit draft/test titles, label holds, or explicit do-not-merge notices in PR metadata. */
+/** Body phrase that means an integration-management session owns the PR. */
+export const INTEGRATION_SESSION_OWNER_MARKER = "통합관리 세션 담당";
+export const INTEGRATION_SESSION_OWNER_HOLD = "blocked_integration_session_owner";
+
+export function integrationSessionOwnerHold(body: string | null | undefined): string | null {
+  return typeof body === "string" && body.includes(INTEGRATION_SESSION_OWNER_MARKER)
+    ? INTEGRATION_SESSION_OWNER_HOLD
+    : null;
+}
+
+/**
+ * Fail-closed reason to refuse starting Hide/HC implementation for a queued pr_fix.
+ * A failed inspection is a refusal: absence of the delegation marker was not confirmed.
+ * Existing deferred, owner-decision, and explicit holds also refuse.
+ */
+export function prFixStartHold(readiness: PrMergeReadiness): string | null {
+  if (!readiness.ok) return `pr_inspect_failed:${readiness.error ?? "unknown"}`;
+  return detectPrHoldReason(readiness);
+}
+
+/** A failed inspection is retried, a hold waits for its release, and a missing target stays blocked. */
+export function prFixRefusal(startHold: string): { outcome: "failed" | "blocked"; summary: string } {
+  const summary = `pr_fix refused before implementation: ${startHold}`;
+  if (startHold === "pr_inspect_failed:missing_target") return { outcome: "blocked", summary };
+  if (startHold.startsWith("pr_inspect_failed:")) return { outcome: "failed", summary };
+  return { outcome: "blocked", summary: `${HELD_PREFIX}${summary}` };
+}
+
+/** Detect explicit draft/test titles, label holds, delegation markers, or explicit do-not-merge notices in PR metadata. */
 export function detectPrHoldReason(
   details: Pick<PrMergeReadiness, "title" | "body" | "baseRefName" | "commentsText"> & {
     labels?: readonly string[];
@@ -37,6 +65,8 @@ export function detectPrHoldReason(
   if (/^(?:\[\s*(?:draft|wip|시험)\s*\]|\s*(?:draft|wip|시험)\s*:)/i.test(title)) {
     return "blocked_hold_title";
   }
+  const integrationHold = integrationSessionOwnerHold(details.body);
+  if (integrationHold) return integrationHold;
 
   const allText = [details.body, ...details.commentsText].filter(Boolean).join("\n");
   if (/(?:병합(?:\s*[·,/]\s*배포)?\s*(?:금지|하지\s*말\s*것)|초안에\s*남깁니다|초안으로\s*유지)/u.test(allText)) {
@@ -74,6 +104,13 @@ const OWNER_BOUNDARY_RULES: ReadonlyArray<{ category: string; pattern: RegExp }>
 const OWNER_LABELS = new Set(["needs-owner", "owner-decision", "대표결정", "대표-결정"]);
 export const OWNER_APPROVED_LABEL = "owner-approved";
 const DEFERRED_LABELS = new Set(["deferred", "wontfix", "on-hold", "hold", "보류"]);
+const NON_ACTIONABLE_ISSUE_LABELS = new Set([
+  "blocked",
+  "status:blocked",
+  "ci-blocked",
+  "status:in-review",
+  "status:in-progress",
+]);
 
 /** Category of an owner-only approval boundary named by a title or labels (money, sending, Notion, access, production), else null. */
 export function ownerBoundaryCategory(title: string, labels: readonly string[] = []): string | null {
@@ -103,8 +140,51 @@ export function isDeferredIssue(title: string, labels: readonly string[]): boole
   return /\[\s*(?:deferred|보류)\s*\]/i.test(title) || labels.some((l) => DEFERRED_LABELS.has(l.toLowerCase()));
 }
 
+/** Issue-only workflow labels that mean work is blocked, already in review/progress, or an umbrella program epic. */
+export function isNonActionableIssueLabel(labels: readonly string[]): boolean {
+  return labels.some((raw) => {
+    const l = raw.toLowerCase();
+    return NON_ACTIONABLE_ISSUE_LABELS.has(l) || l.startsWith("program:");
+  });
+}
+
+export function blockEvidenceFingerprint(input: {
+  headSha: string;
+  failing: readonly string[];
+  conflict: boolean;
+  unresolvedCount: number;
+  codexState: string;
+  aiBlockedReason: string | null;
+}): string {
+  return [
+    input.headSha,
+    [...input.failing].sort().join(","),
+    input.conflict ? "conflict" : "clean",
+    String(input.unresolvedCount),
+    input.codexState,
+    input.aiBlockedReason ?? "",
+  ].join("|");
+}
+
+/** Same block evidence does not enqueue again. A changed head, check, Codex state, or AI reason does. */
+export function rejudgeAction(previousFingerprint: string | null, currentFingerprint: string): "skip" | "enqueue" {
+  if (previousFingerprint === currentFingerprint) return "skip";
+  return "enqueue";
+}
+
 export function issueBranchName(issueNumber: number): string {
   return `autoloop/issue-${issueNumber}`;
+}
+
+/** PR numbers explicitly named in an issue title (`PR #144`, `PR#121`). Bare `#N` is not a reference. */
+export function explicitPrNumbers(title: string): number[] {
+  const found: number[] = [];
+  for (const match of title.matchAll(/\bPR\s*#(\d+)/gi)) {
+    const n = Number(match[1]);
+    if (!Number.isInteger(n) || n <= 0 || found.includes(n)) continue;
+    found.push(n);
+  }
+  return found;
 }
 
 const REVIEW_SKIP_LOCKFILES = new Set([
@@ -173,6 +253,26 @@ export function retryableDedupeKey(
   return key;
 }
 
+/** Marks a blocked item that may run again once its hold is gone. Owner decisions, closed issues and merged PRs do not get it. */
+export const HELD_PREFIX = "Held until released: ";
+
+/** Queue an item again if only a hold stopped it. Call it once the scan has found the target actionable. */
+function releaseHeld(store: AutoloopStore, dedupeKey: string, now: number): string {
+  const item = store.findByDedupeKey(dedupeKey);
+  if (item?.state === "blocked" && item.resultSummary?.startsWith(HELD_PREFIX)) {
+    store.requeueDeferredWorkItem(item.id, now, "Hold released", now);
+  }
+  return dedupeKey;
+}
+
+/** Block work queued before its issue or PR was held, merged, or started needing an owner decision. Running items are left alone. */
+function stopQueued(store: AutoloopStore, kind: "issue_implement" | "pr_fix", repo: string, targetRef: string, summary: string, now: number): void {
+  for (const item of store.listWorkItems({ track: "github", state: "queued", limit: 1000 })) {
+    if (item.repo !== repo || item.targetRef !== targetRef || item.kind !== kind) continue;
+    store.finishWorkItem(item.id, "blocked", { summary }, now);
+  }
+}
+
 /** Close a pending `[대표 결정]` record once the owner approved (label) or put the item on hold. */
 function settleOwnerDecision(store: AutoloopStore, dedupeKey: string, outcome: "approved" | "hold", now: number): void {
   const pending = store.findByDedupeKey(dedupeKey);
@@ -194,6 +294,44 @@ function settleClosedTargets(store: AutoloopStore, repo: string, prefix: "pr#" |
     if (item.repo !== repo || !item.targetRef?.startsWith(prefix)) continue;
     if (openNumbers.has(Number(item.targetRef.slice(prefix.length)))) continue;
     store.finishWorkItem(item.id, "cancelled", { summary: `${prefix === "pr#" ? "PR" : "Issue"} is no longer open` }, now);
+  }
+}
+
+function recordIssueRevalidation(
+  store: AutoloopStore,
+  input: { repo: string; issueNumber: number; title: string; url: string; branchName: string; mergedPrNumber: number; mergedPrUrl: string },
+  now: number,
+): void {
+  const res = store.enqueueWorkItem(
+    {
+      dedupeKey: `gh:issue_revalidate:${input.repo}#${input.issueNumber}`,
+      track: "github",
+      kind: "issue_revalidate",
+      source: "github",
+      repo: input.repo,
+      targetRef: `issue#${input.issueNumber}`,
+      title: `[Revalidate] ${input.repo} #${input.issueNumber}: ${input.title.slice(0, 80)}`,
+      description: [
+        `Issue: ${input.url}`,
+        `Merged PR: ${input.mergedPrUrl}`,
+        `Branch ${input.branchName} already has merged PR #${input.mergedPrNumber}.`,
+        "Do not implement again. This is a revalidation candidate only.",
+      ].join("\n"),
+      payload: {
+        url: input.url,
+        issueNumber: input.issueNumber,
+        branchName: input.branchName,
+        mergedPrNumber: input.mergedPrNumber,
+        mergedPrUrl: input.mergedPrUrl,
+        revalidationOnly: true,
+      },
+      priority: 20,
+      initialState: "blocked",
+    },
+    now,
+  );
+  if (res.created) {
+    store.finishWorkItem(res.item.id, "blocked", { summary: "Revalidation candidate: implementing PR already merged" }, now);
   }
 }
 
@@ -237,6 +375,8 @@ export function evaluatePrAutoMergeEligibility(
     localVerifyPassed?: boolean | null;
     aiReviewVerdict?: "PASS" | "BLOCK" | null;
     aiReviewRequired?: boolean;
+    /** Worker pre-gate only: let an independent review run before treating Codex failure as a merge block. */
+    deferIndependentReview?: boolean;
   },
 ): PrAutoMergeDecision {
   const reject = (reason: string, pendingCi = false): PrAutoMergeDecision => ({
@@ -263,7 +403,15 @@ export function evaluatePrAutoMergeEligibility(
     return reject(`review_decision_${details.reviewDecision.toLowerCase()}`);
   }
   if (details.unresolvedThreadCount > 0) return reject(`unresolved_review_threads_${details.unresolvedThreadCount}`);
-  if (details.codexHasUnresolvedFindings) return reject("codex_unresolved_findings");
+  if (details.codexHasUnresolvedFindings || details.codexReviewState === "unresolved") {
+    return reject("codex_unresolved_findings");
+  }
+  if (details.codexReviewState === "unavailable" && opts.aiReviewVerdict === "BLOCK") {
+    return reject("ai_review_blocked");
+  }
+  if (details.codexReviewState === "unavailable" && opts.aiReviewVerdict !== "PASS" && !opts.deferIndependentReview) {
+    return reject("codex_review_unavailable");
+  }
   if (details.failingChecks.length > 0) return reject(`failing_checks:${details.failingChecks.slice(0, 3).join(",")}`);
   if (details.pendingChecks.length > 0) return reject(`pending_checks:${details.pendingChecks.slice(0, 3).join(",")}`, true);
 
@@ -379,12 +527,17 @@ export async function runGitHubScan(
   let issuesRead = 0;
   const issuesDisabled: string[] = [];
   const errors: string[] = [];
+  const openEvidence: Record<string, { prs?: { underCap: boolean; numbers: number[] }; issues?: { underCap: boolean; numbers: number[] } }> = {};
+  let stoppedForCap = false;
   const cap = config.github.maxNewTasksPerScan;
   const retryCooldownMs = (config.github.failedRetryCooldownHours ?? 6) * 3600_000;
 
   for (const repoCfg of config.github.repos) {
     if (changedRepos && !changedRepos.has(repoCfg.repo)) continue;
-    if (enqueued >= cap) break;
+    if (enqueued >= cap) {
+      stoppedForCap = true;
+      break;
+    }
     scannedRepos++;
 
     const localAvailable = Boolean(repoCfg.localPath && existsSync(repoCfg.localPath));
@@ -393,8 +546,13 @@ export async function runGitHubScan(
       errors.push(`${repoCfg.repo} PRs: ${prRes.error}`);
     } else {
       prsRead += prRes.items.length;
+      const prNumbers = prRes.items.map((pr) => pr.number);
+      openEvidence[repoCfg.repo] = {
+        ...openEvidence[repoCfg.repo],
+        prs: prRes.items.length < 20 ? { underCap: true, numbers: prNumbers } : { underCap: false, numbers: [] },
+      };
       if (prRes.items.length < 20) {
-        settleClosedTargets(store, repoCfg.repo, "pr#", new Set(prRes.items.map((pr) => pr.number)), now);
+        settleClosedTargets(store, repoCfg.repo, "pr#", new Set(prNumbers), now);
       }
       for (const pr of prRes.items) {
         if (enqueued >= cap) break;
@@ -439,17 +597,29 @@ export async function runGitHubScan(
 
         const uniqueFail = [...new Set(failingChecks)];
         const hasConflict = pr.mergeable === "CONFLICTING" || readiness?.mergeable === "CONFLICTING";
-        const listHold = detectPrHoldReason({
-          title: pr.title,
-          body: "",
-          baseRefName: pr.baseRefName,
-          commentsText: [],
-          labels: prLabels,
-        });
-        const holdReason = readiness?.ok ? detectPrHoldReason(readiness) : listHold;
+        const listedBody = typeof pr.body === "string" ? pr.body : "";
+        const inspectedBody = readiness?.ok ? readiness.body : "";
+        // The list and the inspect read the body at different moments. A marker in either one holds the PR.
+        const holdReason = detectPrHoldReason(
+          readiness?.ok
+            ? {
+                ...readiness,
+                body: [listedBody, inspectedBody].filter(Boolean).join("\n"),
+                labels: readiness.labels ?? prLabels,
+              }
+            : {
+                title: pr.title,
+                body: listedBody,
+                baseRefName: pr.baseRefName,
+                commentsText: [],
+                labels: prLabels,
+              },
+        );
+        if (holdReason) stopQueued(store, "pr_fix", repoCfg.repo, `pr#${pr.number}`, `${HELD_PREFIX}${holdReason}`, now);
         const readinessGap = readinessBlocksAutoFix(readiness, pr);
         const unresolvedCount = readiness?.ok ? readiness.unresolvedThreadCount : 0;
-        const codexUnresolved = readiness?.ok ? readiness.codexHasUnresolvedFindings : false;
+        const codexState = readiness?.ok ? readiness.codexReviewState : "absent";
+        const codexUnresolved = codexState === "unresolved";
         const pendingCount = readiness?.ok ? readiness.pendingChecks.length : 0;
         const aiBlockCursor = store.getCursor<{ headRefOid?: string; reason?: string }>(
           `gh:ai_block:${repoCfg.repo}#${pr.number}`,
@@ -463,7 +633,22 @@ export async function runGitHubScan(
           !pr.isDraft &&
           (failingOrConflict || unresolvedCount > 0 || codexUnresolved || Boolean(aiBlockedReason));
 
+        const blockFingerprint = blockEvidenceFingerprint({
+          headSha: pr.headRefOid,
+          failing: uniqueFail,
+          conflict: hasConflict,
+          unresolvedCount,
+          codexState,
+          aiBlockedReason,
+        });
+        const evidenceKey = `gh:block_evidence:${repoCfg.repo}#${pr.number}`;
+        const previousFingerprint = store.getCursor<{ fingerprint?: string }>(evidenceKey)?.fingerprint ?? null;
+        const rejudgeKey = `gh:pr_rejudge:${repoCfg.repo}#${pr.number}:${pr.headRefOid.slice(0, 12)}`;
         if (!readinessGap && hasTechnicalBlock) {
+          const prevRejudge = store.getCursor<{ done?: boolean; cycle?: number }>(rejudgeKey);
+          const cycle = prevRejudge?.done === false ? (prevRejudge.cycle ?? 1) : (prevRejudge?.cycle ?? 0) + 1;
+          store.setCursor(rejudgeKey, { done: false, cycle }, now);
+          store.setCursor(evidenceKey, { fingerprint: blockFingerprint, at: now }, now);
           const reasonParts = [
             uniqueFail.length > 0 ? `failing checks: ${uniqueFail.join(", ")}` : "",
             hasConflict ? "merge conflict vs base" : "",
@@ -507,13 +692,17 @@ export async function runGitHubScan(
 
           const res = store.enqueueWorkItem(
             {
-              dedupeKey: retryableDedupeKey(
+              dedupeKey: releaseHeld(
                 store,
-                `gh:pr_fix:${repoCfg.repo}#${pr.number}:${pr.headRefOid.slice(0, 12)}${
-                  aiBlockedReason ? `:ai-${createHash("sha1").update(aiBlockedReason).digest("hex").slice(0, 8)}` : ""
-                }${approvedSuffix}`,
+                retryableDedupeKey(
+                  store,
+                  `gh:pr_fix:${repoCfg.repo}#${pr.number}:${pr.headRefOid.slice(0, 12)}${
+                    aiBlockedReason ? `:ai-${createHash("sha1").update(aiBlockedReason).digest("hex").slice(0, 8)}` : ""
+                  }${approvedSuffix}`,
+                  now,
+                  retryCooldownMs,
+                ),
                 now,
-                retryCooldownMs,
               ),
               track: "github",
               kind: localAvailable ? "pr_fix" : "pr_inspect",
@@ -564,14 +753,36 @@ export async function runGitHubScan(
           );
           if (res.created) enqueued++;
         } else if (!pr.isDraft && pendingCount === 0) {
+          const priorBlockSameHead = Boolean(previousFingerprint?.startsWith(`${pr.headRefOid}|`));
+          const rejudge = store.getCursor<{ done?: boolean; cycle?: number; inspectKey?: string }>(rejudgeKey);
+          const oneShotRejudge = priorBlockSameHead || Boolean(rejudge);
+          if (oneShotRejudge) {
+            if (previousFingerprint) store.setCursor(evidenceKey, { fingerprint: "", clearedAt: now }, now);
+          }
+          // An inspect finished under a hold says nothing about the PR once the hold is gone, so it gets its own key.
+          const inspectBase = `gh:pr_inspect:${repoCfg.repo}#${pr.number}:${pr.headRefOid.slice(0, 12)}:${(readiness?.mergeStateStatus ?? "unknown").toLowerCase()}${holdReason ? "-held" : ""}${approvedSuffix}`;
+          const liftCycle = rejudge?.cycle ?? 1;
+          const priorInspect = oneShotRejudge ? store.findByDedupeKey(inspectBase) : null;
+          const storedKey = rejudge?.inspectKey;
+          const storedMatches = typeof storedKey === "string" && (storedKey === inspectBase || storedKey.startsWith(`${inspectBase}:`));
+          const inspectKey = storedMatches
+            ? storedKey
+            : (priorInspect?.state === "completed" ? `${inspectBase}:cycle${liftCycle}` : inspectBase);
+          if (oneShotRejudge) {
+            store.setCursor(rejudgeKey, { done: rejudge?.done === true, at: now, cycle: liftCycle, inspectKey }, now);
+          }
+          const original = store.findByDedupeKey(inspectKey);
+          if (oneShotRejudge && storedMatches && rejudge?.done === true && (!original || original.state !== "failed")) {
+            continue;
+          }
+          const dedupeKey = retryableDedupeKey(store, inspectKey, now, retryCooldownMs);
+          const retryHit = dedupeKey === inspectKey ? original : store.findByDedupeKey(dedupeKey);
+          if (retryHit && retryHit.state !== "failed") {
+            continue;
+          }
           const res = store.enqueueWorkItem(
             {
-              dedupeKey: retryableDedupeKey(
-                store,
-                `gh:pr_inspect:${repoCfg.repo}#${pr.number}:${pr.headRefOid.slice(0, 12)}:${(readiness?.mergeStateStatus ?? "unknown").toLowerCase()}${approvedSuffix}`,
-                now,
-                retryCooldownMs,
-              ),
+              dedupeKey,
               track: "github",
               kind: "pr_inspect",
               source: "github",
@@ -603,48 +814,56 @@ export async function runGitHubScan(
             },
             now,
           );
+          if (oneShotRejudge) store.setCursor(rejudgeKey, { done: true, at: now, cycle: liftCycle, inspectKey }, now);
           if (res.created) enqueued++;
         } else if (
           pr.isDraft &&
           config.github.promoteSafeDrafts &&
           !failingOrConflict &&
-          !detectPrHoldReason({ title: pr.title, body: "", baseRefName: pr.baseRefName, commentsText: [], labels: prLabels })
+          !holdReason
         ) {
-          const res = store.enqueueWorkItem(
-            {
-              dedupeKey: retryableDedupeKey(
-                store,
-                `gh:pr_promote:${repoCfg.repo}#${pr.number}:${pr.headRefOid.slice(0, 12)}${approvedSuffix}`,
-                now,
-                retryCooldownMs,
-              ),
-              track: "github",
-              kind: "pr_promote",
-              source: "github",
-              repo: repoCfg.repo,
-              targetRef: `pr#${pr.number}`,
-              headSha: pr.headRefOid,
-              title: `[PR Promote] ${repoCfg.repo} #${pr.number}: ${pr.title.slice(0, 80)}`,
-              description: [
-                `PR: ${pr.url}`,
-                `Branch: ${pr.headRefName} -> ${pr.baseRefName} (head ${pr.headRefOid.slice(0, 10)})`,
-                "Draft without hold markers: verify locally and with CI, then mark ready so the fail-closed merge gate can take it.",
-              ].join("\n"),
-              payload: {
-                url: pr.url,
-                prNumber: pr.number,
-                headRefName: pr.headRefName,
-                baseRefName: pr.baseRefName,
-                headRefOid: pr.headRefOid,
-                localPath: localAvailable ? repoCfg.localPath : null,
-                testCommand: repoCfg.testCommand,
-                preferHide: false,
+          const draftReadiness = await gh.inspectPrMergeReadiness(repoCfg.repo, pr.number);
+          // Failed inspection is not "no hold". Do not enqueue ready/write.
+          const confirmedHold = draftReadiness.ok ? detectPrHoldReason(draftReadiness) : "pr_inspect_failed";
+          if (confirmedHold) {
+            // Confirmed hold, including an integration-session owner, or a failed inspect: do not mark ready.
+          } else {
+            const res = store.enqueueWorkItem(
+              {
+                dedupeKey: retryableDedupeKey(
+                  store,
+                  `gh:pr_promote:${repoCfg.repo}#${pr.number}:${pr.headRefOid.slice(0, 12)}${approvedSuffix}`,
+                  now,
+                  retryCooldownMs,
+                ),
+                track: "github",
+                kind: "pr_promote",
+                source: "github",
+                repo: repoCfg.repo,
+                targetRef: `pr#${pr.number}`,
+                headSha: pr.headRefOid,
+                title: `[PR Promote] ${repoCfg.repo} #${pr.number}: ${pr.title.slice(0, 80)}`,
+                description: [
+                  `PR: ${pr.url}`,
+                  `Branch: ${pr.headRefName} -> ${pr.baseRefName} (head ${pr.headRefOid.slice(0, 10)})`,
+                  "Draft without hold markers: verify locally and with CI, then mark ready so the fail-closed merge gate can take it.",
+                ].join("\n"),
+                payload: {
+                  url: pr.url,
+                  prNumber: pr.number,
+                  headRefName: pr.headRefName,
+                  baseRefName: pr.baseRefName,
+                  headRefOid: pr.headRefOid,
+                  localPath: localAvailable ? repoCfg.localPath : null,
+                  testCommand: repoCfg.testCommand,
+                  preferHide: false,
+                },
+                priority: 50,
               },
-              priority: 50,
-            },
-            now,
-          );
-          if (res.created) enqueued++;
+              now,
+            );
+            if (res.created) enqueued++;
+          }
         }
       }
     }
@@ -688,7 +907,10 @@ export async function runGitHubScan(
       }
     }
 
-    if (enqueued >= cap) break;
+    if (enqueued >= cap) {
+      stoppedForCap = true;
+      break;
+    }
 
     const issuesRes = await gh.listOpenIssues(repoCfg.repo);
     if (issuesRes.issuesDisabled) {
@@ -697,8 +919,15 @@ export async function runGitHubScan(
       errors.push(`${repoCfg.repo} issues: ${issuesRes.error}`);
     } else {
       issuesRead += issuesRes.items.length;
+      const issueNumbers = issuesRes.items.map((issue) => issue.number);
+      openEvidence[repoCfg.repo] = {
+        ...openEvidence[repoCfg.repo],
+        issues: issuesRes.items.length < 100
+          ? { underCap: true, numbers: issueNumbers }
+          : { underCap: false, numbers: [] },
+      };
       if (issuesRes.items.length < 100) {
-        settleClosedTargets(store, repoCfg.repo, "issue#", new Set(issuesRes.items.map((issue) => issue.number)), now);
+        settleClosedTargets(store, repoCfg.repo, "issue#", new Set(issueNumbers), now);
       }
       const openPrBranches = prRes.ok ? new Set(prRes.items.map((pr) => pr.headRefName)) : null;
       for (const issue of issuesRes.items) {
@@ -707,12 +936,17 @@ export async function runGitHubScan(
         const issueOwnerKey = `gh:issue_owner:${repoCfg.repo}#${issue.number}`;
         if (isDeferredIssue(issue.title, labels)) {
           settleOwnerDecision(store, issueOwnerKey, "hold", now);
+          stopQueued(store, "issue_implement", repoCfg.repo, `issue#${issue.number}`, `${HELD_PREFIX}issue is deferred or held`, now);
           continue;
         }
         const issueApproved = labels.includes(OWNER_APPROVED_LABEL);
         if (issueApproved) {
           settleOwnerDecision(store, issueOwnerKey, "approved", now);
-          settleOwnerDecision(store, `gh:issue_impl:${repoCfg.repo}#${issue.number}`, "approved", now);
+          // Approval settles only a row the owner boundary stopped. One stopped by a hold or a merged PR keeps its own reason.
+          const implementKey = `gh:issue_impl:${repoCfg.repo}#${issue.number}`;
+          if (/owner[ _](?:decision|boundary)/i.test(store.findByDedupeKey(implementKey)?.resultSummary ?? "")) {
+            settleOwnerDecision(store, implementKey, "approved", now);
+          }
         }
         const boundary = ownerBoundaryCategory(issue.title, labels);
         if (boundary) {
@@ -728,6 +962,12 @@ export async function runGitHubScan(
             },
             now,
           );
+          stopQueued(store, "issue_implement", repoCfg.repo, `issue#${issue.number}`, `Owner decision required (${boundary})`, now);
+          continue;
+        }
+        // Owner approval does not override a workflow label: an approved issue can still be blocked or in progress elsewhere.
+        if (isNonActionableIssueLabel(labels)) {
+          stopQueued(store, "issue_implement", repoCfg.repo, `issue#${issue.number}`, `${HELD_PREFIX}workflow label`, now);
           continue;
         }
         const branchName = issueBranchName(issue.number);
@@ -749,14 +989,74 @@ export async function runGitHubScan(
             continue;
           }
         }
+        const titledPrs = explicitPrNumbers(issue.title);
+        if (titledPrs.length > 0) {
+          let mergedRef: { number: number; url: string; headRefName: string } | null = null;
+          let everySettled = true;
+          for (const prNumber of titledPrs) {
+            const viewed = await gh.viewPullRequest(repoCfg.repo, prNumber);
+            if (viewed.status === "merged") {
+              mergedRef = viewed;
+              continue;
+            }
+            if (viewed.status === "closed") continue;
+            everySettled = false;
+            if (viewed.status === "unknown") {
+              errors.push(`${repoCfg.repo} title PR #${prNumber} lookup failed for issue #${issue.number}`);
+            }
+          }
+          if (everySettled && mergedRef) {
+            stopQueued(store, "issue_implement", repoCfg.repo, `issue#${issue.number}`, `PR #${mergedRef.number} is already merged`, now);
+            recordIssueRevalidation(
+              store,
+              {
+                repo: repoCfg.repo,
+                issueNumber: issue.number,
+                title: issue.title,
+                url: issue.url,
+                branchName: mergedRef.headRefName,
+                mergedPrNumber: mergedRef.number,
+                mergedPrUrl: mergedRef.url,
+              },
+              now,
+            );
+          }
+          continue;
+        }
+        const merged = await gh.findMergedPrForBranch(repoCfg.repo, branchName);
+        if (merged.status === "unknown") {
+          errors.push(`${repoCfg.repo} merged PR lookup failed for ${branchName}`);
+          continue;
+        }
+        if (merged.status === "merged") {
+          stopQueued(store, "issue_implement", repoCfg.repo, `issue#${issue.number}`, `PR #${merged.number} is already merged`, now);
+          recordIssueRevalidation(
+            store,
+            {
+              repo: repoCfg.repo,
+              issueNumber: issue.number,
+              title: issue.title,
+              url: issue.url,
+              branchName,
+              mergedPrNumber: merged.number,
+              mergedPrUrl: merged.url,
+            },
+            now,
+          );
+          continue;
+        }
         const isPriorityBug = labels.some((l) => l.includes("bug") || l.includes("auto") || l.includes("ci"));
         const res = store.enqueueWorkItem(
           {
-            dedupeKey: retryableDedupeKey(
+            dedupeKey: releaseHeld(
               store,
-              `gh:issue_impl:${repoCfg.repo}#${issue.number}${issueApproved ? ":approved" : ""}`,
+              retryableDedupeKey(
+                store,
+                `gh:issue_impl:${repoCfg.repo}#${issue.number}${issueApproved ? ":approved" : ""}`,
+                now,
+                retryCooldownMs,
+              ),
               now,
-              retryCooldownMs,
             ),
             track: "github",
             kind: "issue_implement",
@@ -790,8 +1090,11 @@ export async function runGitHubScan(
     }
   }
 
+  const scanComplete = errors.length === 0 && !stoppedForCap;
   store.setCursor(changedRepos ? "github:last_change_scan" : "github:last_scan", {
     at: now, scannedRepos, prsRead, issuesRead, issuesDisabled, enqueued, errors,
+    pending: !scanComplete,
+    ...(scanComplete ? { openEvidence } : {}),
     ...(changedRepos ? { repos: [...changedRepos] } : {}),
   }, now);
   return { scannedRepos, enqueued, errors };

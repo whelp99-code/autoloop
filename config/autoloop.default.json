@@ -133,7 +133,7 @@
       {
         "repo": "whelp99-code/price-ai-tax",
         "localPath": "/home/jm/orca/projects/price",
-        "testCommand": "uv run --with-requirements requirements-test.txt pytest -q",
+        "testCommand": "env -u TMPDIR uv run --with-requirements requirements-test.txt python -m pytest -q",
         "defaultBranch": "main",
         "testTimeoutSeconds": 600
       },
@@ -150,6 +150,13 @@
         "testCommand": "bun run test:release",
         "defaultBranch": "main",
         "testTimeoutSeconds": 600
+      },
+      {
+        "repo": "whelp99-code/whelp99-code-sangfor-engineer-mcp",
+        "localPath": "/home/jm/orca/projects/whelp99-code-sangfor-engineer-mcp",
+        "testCommand": "PATH=/home/jm/.nvm/versions/node/v22.23.2/bin:$PATH pnpm run db:generate && PATH=/home/jm/.nvm/versions/node/v22.23.2/bin:$PATH pnpm run lint && PATH=/home/jm/.nvm/versions/node/v22.23.2/bin:$PATH pnpm exec vitest run --config vitest.config.ts --testTimeout=15000",
+        "defaultBranch": "main",
+        "testTimeoutSeconds": 900
       },
       {
         "repo": "whelp99-code/tether-macos",

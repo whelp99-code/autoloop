@@ -13,6 +13,8 @@ export interface GhPrSummary {
   reviewDecision: string;
   updatedAt: string;
   labels?: Array<{ name: string }>;
+  /** Present when `gh pr list` included body. Missing means the list did not carry it. */
+  body?: string | null;
   statusCheckRollup?: Array<{
     name?: string;
     context?: string;
@@ -72,6 +74,7 @@ export interface PrMergeReadiness {
   failingChecks: string[];
   pendingChecks: string[];
   codexHasUnresolvedFindings: boolean;
+  codexReviewState: CodexReviewState;
   allowMergeCommit: boolean;
   allowSquashMerge: boolean;
   allowRebaseMerge: boolean;
@@ -143,31 +146,50 @@ query($owner:String!, $name:String!, $pr:Int!) {
 }
 `;
 
-export function parseCodexHasUnresolvedFindings(comments: readonly string[], expectedSha?: string): boolean {
+export type CodexReviewState = "unresolved" | "clear" | "unavailable" | "absent";
+
+type CodexLane = { commit_sha?: string | null; has_unresolved_findings?: boolean | null; status?: string | null };
+
+function laneCodexState(lane: CodexLane | null | undefined, relevant: boolean): CodexReviewState | null {
+  if (!relevant || !lane) return null;
+  if (lane.status === "failed") return "unavailable";
+  if (lane.has_unresolved_findings === true) return "unresolved";
+  if (lane.status === "completed") return "clear";
+  return null;
+}
+
+function combineCodexStates(states: readonly CodexReviewState[]): CodexReviewState {
+  if (states.includes("unresolved")) return "unresolved";
+  if (states.includes("unavailable")) return "unavailable";
+  if (states.includes("clear")) return "clear";
+  return "absent";
+}
+
+/** Latest machine comment for this head. `failed` is review-unavailable even when the flag is true. */
+export function parseCodexReviewState(comments: readonly string[], expectedSha?: string): CodexReviewState {
   for (let i = comments.length - 1; i >= 0; i--) {
     const body = comments[i] ?? "";
     const match = body.match(/<!--\s*codex-review-state:v1\s+(\{[\s\S]*?\})\s*-->/);
-    if (!match) continue;
+    if (!match?.[1]) continue;
     try {
-      const parsed = JSON.parse(match[1]) as {
-        code_review?: { commit_sha?: string | null; has_unresolved_findings?: boolean | null; status?: string | null };
-        security_review?: { commit_sha?: string | null; has_unresolved_findings?: boolean | null; status?: string | null };
-      };
+      const parsed = JSON.parse(match[1]) as { code_review?: CodexLane; security_review?: CodexLane };
       const code = parsed.code_review;
       const sec = parsed.security_review;
-      const codeRelevant = !expectedSha || !code?.commit_sha || code.commit_sha === expectedSha;
-      const secRelevant = !expectedSha || !sec?.commit_sha || sec.commit_sha === expectedSha;
-      if ((codeRelevant && code?.has_unresolved_findings === true) || (secRelevant && sec?.has_unresolved_findings === true)) {
-        return true;
-      }
-      if (codeRelevant && code?.status === "completed") {
-        return false;
-      }
+      const states = [
+        laneCodexState(code, !expectedSha || !code?.commit_sha || code.commit_sha === expectedSha),
+        laneCodexState(sec, !expectedSha || !sec?.commit_sha || sec.commit_sha === expectedSha),
+      ].filter((state): state is CodexReviewState => state !== null);
+      if (states.length === 0) continue;
+      return combineCodexStates(states);
     } catch {
       // Ignore malformed machine comment and check older comments
     }
   }
-  return false;
+  return "absent";
+}
+
+export function parseCodexHasUnresolvedFindings(comments: readonly string[], expectedSha?: string): boolean {
+  return parseCodexReviewState(comments, expectedSha) === "unresolved";
 }
 
 export interface GhRunner {
@@ -250,6 +272,7 @@ function acceptPrSummary(item: unknown): item is GhPrSummary {
   if (typeof item.isDraft !== "boolean") return false;
   if (typeof item.headRefName !== "string" || item.headRefName.length === 0) return false;
   if (typeof item.headRefOid !== "string") return false;
+  if (item.body != null && typeof item.body !== "string") return false;
   return validLabelList(item.labels, false) && validRollup(item.statusCheckRollup);
 }
 
@@ -485,7 +508,7 @@ export class GhAdapter {
         "--limit",
         "20",
         "--json",
-        "number,title,url,isDraft,headRefName,headRefOid,baseRefName,mergeable,reviewDecision,updatedAt,labels,statusCheckRollup",
+        "number,title,url,isDraft,headRefName,headRefOid,baseRefName,mergeable,reviewDecision,updatedAt,labels,body,statusCheckRollup",
       ]);
     } catch (err) {
       return { ok: false, items: [], error: String(err) };
@@ -600,6 +623,7 @@ export class GhAdapter {
       failingChecks: [],
       pendingChecks: [],
       codexHasUnresolvedFindings: false,
+      codexReviewState: "absent",
       allowMergeCommit: false,
       allowSquashMerge: false,
       allowRebaseMerge: false,
@@ -706,6 +730,7 @@ export class GhAdapter {
       }
       if (pr.number !== prNumber) return baseFail(`malformed graphql: pullRequest number ${pr.number} != ${prNumber}`, "malformed");
       if (typeof pr.isDraft !== "boolean") return baseFail("malformed graphql: missing isDraft", "malformed");
+      if (typeof pr.body !== "string") return baseFail("malformed graphql: missing body", "malformed");
       const threadFault = connectionFault(pr.reviewThreads, "reviewThreads", "hasNextPage", REVIEW_THREAD_CAP);
       if (threadFault) return baseFail(threadFault.error, threadFault.failureClass);
       const commentFault = connectionFault(pr.comments, "comments", "hasPreviousPage", COMMENT_CAP);
@@ -799,7 +824,8 @@ export class GhAdapter {
         totalChecks: contexts.length,
         failingChecks,
         pendingChecks,
-        codexHasUnresolvedFindings: parseCodexHasUnresolvedFindings(commentsText, pr.headRefOid),
+        codexReviewState: parseCodexReviewState(commentsText, pr.headRefOid),
+        codexHasUnresolvedFindings: parseCodexReviewState(commentsText, pr.headRefOid) === "unresolved",
         allowMergeCommit: Boolean(repoNode.mergeCommitAllowed),
         allowSquashMerge: Boolean(repoNode.squashMergeAllowed),
         allowRebaseMerge: Boolean(repoNode.rebaseMergeAllowed),
@@ -853,6 +879,135 @@ export class GhAdapter {
       out.push(`### Workflow: ${run.name} (${run.url})\n${excerpt || "(no failed step log)"}`);
     }
     return out;
+  }
+
+  /** Merged PR on `branch`, none, or unknown when the lookup itself failed. */
+  async findMergedPrForBranch(
+    repo: string,
+    branch: string,
+  ): Promise<{ status: "merged"; number: number; url: string } | { status: "none" } | { status: "unknown" }> {
+    let res: { exitCode: number; stdout: string; stderr: string };
+    try {
+      res = await this.runner.exec([
+        "pr",
+        "list",
+        "-R",
+        repo,
+        "--state",
+        "merged",
+        "--head",
+        branch,
+        "--limit",
+        "1",
+        "--json",
+        "number,url,state",
+      ]);
+    } catch {
+      return { status: "unknown" };
+    }
+    if (res.exitCode !== 0) return { status: "unknown" };
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(res.stdout);
+    } catch {
+      return { status: "unknown" };
+    }
+    if (!Array.isArray(parsed)) return { status: "unknown" };
+    const row = parsed.find((item) => {
+      if (!item || typeof item !== "object") return false;
+      return (item as { state?: unknown }).state === "MERGED";
+    }) as { number?: unknown; url?: unknown } | undefined;
+    if (!row) return { status: "none" };
+    if (typeof row.number !== "number" || !Number.isFinite(row.number) || typeof row.url !== "string") {
+      return { status: "unknown" };
+    }
+    return { status: "merged", number: row.number, url: row.url };
+  }
+
+  /** Same-repo PR named by number. Unknown when gh fails, JSON is bad, or identity fields are missing. */
+  async viewPullRequest(
+    repo: string,
+    prNumber: number,
+  ): Promise<
+    | { status: "open" | "merged" | "closed"; number: number; url: string; headRefName: string }
+    | { status: "unknown" }
+  > {
+    let res: { exitCode: number; stdout: string; stderr: string };
+    try {
+      res = await this.runner.exec([
+        "pr",
+        "view",
+        String(prNumber),
+        "-R",
+        repo,
+        "--json",
+        "number,state,url,headRefName",
+      ]);
+    } catch {
+      return { status: "unknown" };
+    }
+    if (res.exitCode !== 0) return { status: "unknown" };
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(res.stdout);
+    } catch {
+      return { status: "unknown" };
+    }
+    if (!parsed || typeof parsed !== "object") return { status: "unknown" };
+    const row = parsed as { number?: unknown; state?: unknown; url?: unknown; headRefName?: unknown };
+    if (row.number !== prNumber || typeof row.url !== "string" || !row.url || typeof row.headRefName !== "string" || !row.headRefName) {
+      return { status: "unknown" };
+    }
+    const state = String(row.state ?? "").toUpperCase();
+    if (state === "OPEN") return { status: "open", number: prNumber, url: row.url, headRefName: row.headRefName };
+    if (state === "MERGED") return { status: "merged", number: prNumber, url: row.url, headRefName: row.headRefName };
+    if (state === "CLOSED") return { status: "closed", number: prNumber, url: row.url, headRefName: row.headRefName };
+    return { status: "unknown" };
+  }
+
+  /** One issue. Unknown when gh fails, JSON is bad, or the number does not match. */
+  async viewIssue(
+    repo: string,
+    issueNumber: number,
+  ): Promise<
+    | { status: "open"; number: number; title: string; url: string; labels: string[] }
+    | { status: "closed"; number: number }
+    | { status: "unknown" }
+  > {
+    let res: { exitCode: number; stdout: string; stderr: string };
+    try {
+      res = await this.runner.exec([
+        "issue",
+        "view",
+        String(issueNumber),
+        "-R",
+        repo,
+        "--json",
+        "number,title,state,url,labels",
+      ]);
+    } catch {
+      return { status: "unknown" };
+    }
+    if (res.exitCode !== 0) return { status: "unknown" };
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(res.stdout);
+    } catch {
+      return { status: "unknown" };
+    }
+    if (!parsed || typeof parsed !== "object") return { status: "unknown" };
+    const row = parsed as { number?: unknown; title?: unknown; state?: unknown; url?: unknown; labels?: unknown };
+    if (row.number !== issueNumber) return { status: "unknown" };
+    const state = String(row.state ?? "").toUpperCase();
+    if (state === "CLOSED") return { status: "closed", number: issueNumber };
+    if (state !== "OPEN" || typeof row.title !== "string" || typeof row.url !== "string") return { status: "unknown" };
+    const labels = Array.isArray(row.labels)
+      ? row.labels.flatMap((label) => {
+          if (!label || typeof label !== "object" || typeof (label as { name?: unknown }).name !== "string") return [];
+          return [(label as { name: string }).name];
+        })
+      : [];
+    return { status: "open", number: issueNumber, title: row.title, url: row.url, labels };
   }
 
   /** True when an open PR targets `branch`, false when the capped list is empty, null when the answer is uncertain. */

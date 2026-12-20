@@ -56,7 +56,7 @@ test("fast issue detection scans only the changed repo and never postpones full 
     reads.length = 0;
     hashes["acme/b"] = "b2";
     expect((await probe(17000)).enqueued).toBe(1);
-    expect(reads).toEqual(["acme/b:pr", "acme/b:issue"]);
+    expect(reads).toEqual(["acme/b:pr", "acme/b:issue", "acme/b:pr"]);
     expect(store.listWorkItems().map(i => [i.repo, i.targetRef])).toEqual([["acme/b", "issue#42"]]);
     reads.length = 0;
     expect((await probe(32000)).enqueued).toBe(0);
