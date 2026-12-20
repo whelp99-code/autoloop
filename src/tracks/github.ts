@@ -41,6 +41,12 @@ export function prFixStartHold(readiness: PrMergeReadiness): string | null {
   return detectPrHoldReason(readiness);
 }
 
+/** A failed inspection can be retried. A real hold, or a missing target, stays blocked. */
+export function prFixRefusalOutcome(startHold: string): "failed" | "blocked" {
+  if (startHold.startsWith("pr_inspect_failed:") && !startHold.endsWith(":missing_target")) return "failed";
+  return "blocked";
+}
+
 /** Detect explicit draft/test titles, label holds, delegation markers, or explicit do-not-merge notices in PR metadata. */
 export function detectPrHoldReason(
   details: Pick<PrMergeReadiness, "title" | "body" | "baseRefName" | "commentsText"> & {
