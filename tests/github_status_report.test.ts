@@ -788,7 +788,7 @@ describe("github status report", () => {
     cfg.github.promoteSafeDrafts = false;
     cfg.github.maxNewTasksPerScan = 10;
     cfg.github.repos = [{ repo: "acme/demo", localPath: repoDir, defaultBranch: "main", testCommand: "bun test" }];
-    const queued = [15, 145].map((number) =>
+    const queued = [15, 145, 107, 108].map((number) =>
       store.enqueueWorkItem({
         dedupeKey: `gh:issue_impl:acme/demo#${number}`,
         track: "github",
@@ -822,6 +822,7 @@ describe("github status report", () => {
             issue(15, "Waiting on merged PR"),
             issue(145, "Fix six review findings on PR #144"),
             issue(107, "Approved but still blocked", ["owner-approved", "status:blocked"]),
+            issue(108, "Approved after an owner stop", ["owner-approved"]),
           ]);
         }
         if (args[0] === "api" || args[0] === "run") return reply([]);
@@ -829,11 +830,14 @@ describe("github status report", () => {
       },
     });
     try {
+      store.finishWorkItem(queued[3]!.id, "blocked", { summary: "Owner decision required (owner_label)" }, 1_500);
       await runGitHubScan(cfg, store, gh, 2_000, true);
-      expect(queued.map((item) => store.getWorkItem(item.id)?.state)).toEqual(["blocked", "blocked"]);
+      await runGitHubScan(cfg, store, gh, 3_000, true);
+      expect(queued.map((item) => store.getWorkItem(item.id)?.state)).toEqual(["blocked", "blocked", "blocked", "completed"]);
       const items = store.listWorkItems({ track: "github", limit: 20 });
       expect(items.filter((item) => item.kind === "issue_revalidate").map((item) => item.targetRef).sort()).toEqual(["issue#145", "issue#15"]);
-      expect(items.filter((item) => item.targetRef === "issue#107")).toEqual([]);
+      expect(items.filter((item) => item.targetRef === "issue#107").map((item) => item.state)).toEqual(["blocked"]);
+      expect(items.filter((item) => item.targetRef === "issue#108" && item.state === "queued").map((item) => item.dedupeKey)).toEqual(["gh:issue_impl:acme/demo#108:approved"]);
     } finally {
       store.close();
     }

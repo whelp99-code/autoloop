@@ -942,7 +942,11 @@ export async function runGitHubScan(
         const issueApproved = labels.includes(OWNER_APPROVED_LABEL);
         if (issueApproved) {
           settleOwnerDecision(store, issueOwnerKey, "approved", now);
-          settleOwnerDecision(store, `gh:issue_impl:${repoCfg.repo}#${issue.number}`, "approved", now);
+          // Approval settles only a row the owner boundary stopped. One stopped by a hold or a merged PR keeps its own reason.
+          const implementKey = `gh:issue_impl:${repoCfg.repo}#${issue.number}`;
+          if (/owner[ _](?:decision|boundary)/i.test(store.findByDedupeKey(implementKey)?.resultSummary ?? "")) {
+            settleOwnerDecision(store, implementKey, "approved", now);
+          }
         }
         const boundary = ownerBoundaryCategory(issue.title, labels);
         if (boundary) {
