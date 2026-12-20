@@ -95,16 +95,22 @@ type OpenAbsence = Map<string, { prs?: Set<number>; issues?: Set<number> }>;
 
 function confirmedOpenAbsence(store: AutoloopStore): OpenAbsence {
   const out: OpenAbsence = new Map();
+  const seenAt = new Map<string, number>();
   for (const key of SCAN_CURSOR_KEYS) {
-    const cursor = store.getCursor<ScanCursor>(key);
+    const cursor = store.getCursor<ScanCursor & { at?: number }>(key);
     if (!cursor || cursor.pending !== false) continue;
     if (Array.isArray(cursor.errors) && cursor.errors.length > 0) continue;
     if (!cursor.openEvidence || typeof cursor.openEvidence !== "object") continue;
+    const at = typeof cursor.at === "number" ? cursor.at : 0;
     for (const [repo, kinds] of Object.entries(cursor.openEvidence)) {
       const slot = out.get(repo) ?? {};
       for (const kind of ["prs", "issues"] as const) {
         const row = kinds?.[kind];
         if (!row || row.underCap !== true || !Array.isArray(row.numbers)) continue;
+        const stampKey = `${repo} ${kind}`;
+        const previous = seenAt.get(stampKey);
+        if (previous != null && previous > at) continue;
+        seenAt.set(stampKey, at);
         slot[kind] = new Set(row.numbers.filter((n) => Number.isInteger(n)));
       }
       out.set(repo, slot);

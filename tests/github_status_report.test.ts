@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
 import { GhAdapter } from "../src/adapters/gh.ts";
 import { loadConfig } from "../src/config.ts";
-import { writeStatusReport } from "../src/report.ts";
+import { buildGithubStatus, writeStatusReport } from "../src/report.ts";
 import { AutoloopStore } from "../src/store.ts";
 import { runGitHubScan } from "../src/tracks/github.ts";
 import type { AutoloopConfig } from "../src/types.ts";
@@ -950,6 +950,52 @@ describe("github status report", () => {
       const items = store.listWorkItems({ track: "github", limit: 20 }).filter((item) => item.targetRef === "issue#31");
       expect(items.filter((item) => item.kind === "owner_decision").map((item) => item.state)).toEqual(["blocked"]);
       expect(items.filter((item) => item.kind === "issue_implement" && item.state === "queued")).toEqual([]);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("keeps the newest successful open list when an older full scan is stored later", () => {
+    const { store } = openFixture();
+    try {
+      for (const ref of ["pr#7", "pr#8"]) {
+        const repo = ref === "pr#7" ? "acme/new" : "acme/old";
+        const enqueued = store.enqueueWorkItem({
+          dedupeKey: `${repo}:${ref}`,
+          track: "github",
+          kind: "pr_inspect",
+          source: "github",
+          repo,
+          targetRef: ref,
+          title: `${repo} ${ref}`,
+          description: "open",
+          priority: 50,
+        }, 1);
+        store.finishWorkItem(enqueued.item.id, "completed", { summary: "done" }, 2);
+      }
+      store.setCursor("github:last_change_scan", {
+        at: 500,
+        pending: false,
+        errors: [],
+        openEvidence: {
+          "acme/new": { prs: { underCap: true, numbers: [7] } },
+          "acme/old": { prs: { underCap: true, numbers: [] } },
+        },
+      }, 500);
+      store.setCursor("github:last_scan", {
+        at: 100,
+        pending: false,
+        errors: [],
+        openEvidence: {
+          "acme/new": { prs: { underCap: true, numbers: [] } },
+          "acme/old": { prs: { underCap: true, numbers: [8] } },
+        },
+      }, 100);
+      const view = buildGithubStatus(store);
+      const closeOf = (repo: string, targetRef: string) =>
+        view.dispositions.find((row) => row.repo === repo && row.targetRef === targetRef)?.remoteClose;
+      expect(closeOf("acme/new", "pr#7")).toBe("미확인");
+      expect(closeOf("acme/old", "pr#8")).toBe("종료확인");
     } finally {
       store.close();
     }
