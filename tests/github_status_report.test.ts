@@ -1098,4 +1098,30 @@ describe("github status report", () => {
     }
   });
 
+  test("keeps a proven merge when newer unrelated merge audits exceed the global page", () => {
+    const { store } = openFixture();
+    try {
+      const target = store.enqueueWorkItem({
+        dedupeKey: "acme/demo:pr#7",
+        track: "github",
+        kind: "pr_fix",
+        source: "github",
+        repo: "acme/demo",
+        targetRef: "pr#7",
+        title: "acme/demo pr#7",
+        description: "merged",
+        priority: 50,
+      }, 1);
+      store.finishWorkItem(target.item.id, "completed", { summary: "merged" }, 2);
+      store.audit("pr.auto_merged", target.item.id, { repo: "acme/demo", prNumber: 7 }, 3);
+      for (let i = 0; i < 501; i++) {
+        store.audit("pr.auto_merged", `other-${i}`, { repo: "acme/noise", prNumber: 1000 + i }, 100 + i);
+      }
+      const view = buildGithubStatus(store);
+      expect(view.dispositions.find((row) => row.repo === "acme/demo" && row.targetRef === "pr#7")?.disposition).toBe("proven_merge");
+    } finally {
+      store.close();
+    }
+  });
+
 });

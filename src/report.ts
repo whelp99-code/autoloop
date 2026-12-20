@@ -149,19 +149,31 @@ export function confirmedClosedTargets(store: AutoloopStore): Set<string> {
   return closed;
 }
 
-function mergeProven(
-  target: GithubTargetLatest,
-  audits: readonly AuditRecord[],
-  itemIds: ReadonlySet<string>,
-): boolean {
+function mergeAuditsForTarget(store: AutoloopStore, target: GithubTargetLatest, itemIds: ReadonlySet<string>): AuditRecord[] {
   const prNumber = prNumberFromRef(target.targetRef);
-  return audits.some((audit) => {
-    if (audit.eventType !== "pr.auto_merged") return false;
-    if (audit.refId && itemIds.has(audit.refId)) return true;
-    const repo = audit.detail.repo;
-    const numbered = audit.detail.prNumber;
-    return repo === target.repo && prNumber != null && Number(numbered) === prNumber;
-  });
+  const ids = [...itemIds];
+  const idClause = ids.length > 0 ? `OR ref_id IN (${ids.map(() => "?").join(", ")})` : "";
+  const rows = store.db
+    .query(
+      `SELECT id, event_type, ref_id, detail_json, created_at FROM audit_log
+       WHERE event_type = 'pr.auto_merged'
+         AND (
+           (json_extract(detail_json, '$.repo') = ? AND json_extract(detail_json, '$.prNumber') = ?)
+           ${idClause}
+         )`,
+    )
+    .all(target.repo, prNumber, ...ids) as Array<Record<string, unknown>>;
+  return rows.map((r) => ({
+    id: Number(r.id),
+    eventType: String(r.event_type),
+    refId: (r.ref_id as string | null) ?? null,
+    detail: JSON.parse(String(r.detail_json || "{}")) as Record<string, unknown>,
+    createdAt: Number(r.created_at),
+  }));
+}
+
+function mergeProven(audits: readonly AuditRecord[]): boolean {
+  return audits.some((audit) => audit.eventType === "pr.auto_merged");
 }
 
 function idsForTarget(store: AutoloopStore, repo: string, targetRef: string): Set<string> {
@@ -175,7 +187,6 @@ function idsForTarget(store: AutoloopStore, repo: string, targetRef: string): Se
 
 export function buildGithubStatus(store: AutoloopStore): GithubStatusView {
   const latest = store.listGithubTargetLatest();
-  const audits = store.listAudits({ eventType: "pr.auto_merged", limit: 500 });
   const closed = confirmedClosedTargets(store);
   const openAbsence = confirmedOpenAbsence(store);
   const closedTarget = (repo: string, targetRef: string) => targetConfirmedClosed(repo, targetRef, closed, openAbsence);
@@ -183,7 +194,7 @@ export function buildGithubStatus(store: AutoloopStore): GithubStatusView {
   for (const target of latest) {
     if (!target.targetRef.startsWith("pr#")) continue;
     const ids = idsForTarget(store, target.repo, target.targetRef);
-    const disposition: GithubDisposition = mergeProven(target, audits, ids)
+    const disposition: GithubDisposition = mergeProven(mergeAuditsForTarget(store, target, ids))
       ? "proven_merge"
       : target.latestState === "completed"
         ? "work_completed"
