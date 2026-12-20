@@ -26,6 +26,7 @@ import { runBacklogScan } from "./tracks/backlog.ts";
 import {
   evaluatePrAutoMergeEligibility,
   findRepoConfig,
+  HELD_PREFIX,
   INTEGRATION_SESSION_OWNER_HOLD,
   isDeferredIssue,
   ownerBoundaryCategory,
@@ -243,7 +244,7 @@ export class AutoloopOrchestrator {
     if (!readiness.ok) return refuseTemporary(prFixStartHold(readiness) ?? "pr_inspect_failed:unknown");
     const reason = prFixStartHold(readiness);
     if (!reason) return false;
-    this.deps.store.finishWorkItem(item.id, "blocked", { summary: `pr_fix refused before Hide/HC: ${reason}` }, now);
+    this.deps.store.finishWorkItem(item.id, "blocked", { summary: `${HELD_PREFIX}pr_fix refused before Hide/HC: ${reason}` }, now);
     this.deps.store.audit("pr.fix_refused", item.id, { repo: item.repo, prNumber: prNum, reason }, now);
     if (readiness.ok && reason === INTEGRATION_SESSION_OWNER_HOLD) {
       const head = readiness.headRefOid || item.headSha || "unknown";
@@ -309,7 +310,7 @@ export class AutoloopOrchestrator {
     }
     const labels = viewed.labels.map((label) => label.toLowerCase());
     if (isDeferredIssue(viewed.title, labels)) {
-      this.deps.store.finishWorkItem(item.id, "blocked", { summary: "issue_implement refused: deferred_or_held" }, now);
+      this.deps.store.finishWorkItem(item.id, "blocked", { summary: `${HELD_PREFIX}issue_implement refused: deferred_or_held` }, now);
       this.deps.store.audit("issue.implement_refused", item.id, { repo: item.repo, issueNumber: issueNum, reason: "deferred_or_held" }, now);
       return true;
     }

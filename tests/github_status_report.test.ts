@@ -839,6 +839,44 @@ describe("github status report", () => {
     }
   });
 
+  test("resumes a queued implement after a temporary hold is removed", async () => {
+    const { store } = openFixture();
+    const repoDir = mkdtempSync(join(tmpdir(), "al-gh-hold-lifted-"));
+    dirs.push(repoDir);
+    const cfg = loadConfig();
+    cfg.github.autoImplementIssues = true;
+    cfg.github.promoteSafeDrafts = false;
+    cfg.github.maxNewTasksPerScan = 10;
+    cfg.github.repos = [{ repo: "acme/demo", localPath: repoDir, defaultBranch: "main", testCommand: "bun test" }];
+    let labels: string[] = [];
+    const gh = new GhAdapter(cfg, {
+      async exec(args) {
+        if (args[0] === "issue" && args[1] === "list") {
+          return {
+            exitCode: 0,
+            stderr: "",
+            stdout: JSON.stringify([{ number: 16, title: "Needs implementation", url: "https://github.com/acme/demo/issues/16", updatedAt: "2026-12-19T00:00:00Z", labels: labels.map((name) => ({ name })) }]),
+          };
+        }
+        if (args[0] === "pr" || args[0] === "api" || args[0] === "run") return { exitCode: 0, stderr: "", stdout: "[]" };
+        return { exitCode: 1, stderr: "unexpected", stdout: "" };
+      },
+    });
+    const implementStates = () => store.listWorkItems({ track: "github", limit: 20 }).filter((item) => item.kind === "issue_implement").map((item) => item.state);
+    try {
+      await runGitHubScan(cfg, store, gh, 2_000, true);
+      expect(implementStates()).toEqual(["queued"]);
+      labels = ["hold"];
+      await runGitHubScan(cfg, store, gh, 3_000, true);
+      expect(implementStates()).toEqual(["blocked"]);
+      labels = [];
+      await runGitHubScan(cfg, store, gh, 4_000, true);
+      expect(implementStates()).toEqual(["queued"]);
+    } finally {
+      store.close();
+    }
+  });
+
   test("records an owner decision for a non-actionable issue and does not implement it", async () => {
     const { store } = openFixture();
     const repoDir = mkdtempSync(join(tmpdir(), "al-gh-owner-label-"));
@@ -1018,8 +1056,7 @@ describe("github status report", () => {
   test("keeps the newest successful open list when an older full scan is stored later", () => {
     const { store } = openFixture();
     try {
-      for (const ref of ["pr#7", "pr#8"]) {
-        const repo = ref === "pr#7" ? "acme/new" : "acme/old";
+      for (const [repo, ref] of [["acme/new", "pr#7"], ["acme/old", "pr#8"], ["acme/capped", "pr#9"], ["acme/capped", "pr#10"]] as const) {
         const enqueued = store.enqueueWorkItem({
           dedupeKey: `${repo}:${ref}`,
           track: "github",
@@ -1040,6 +1077,7 @@ describe("github status report", () => {
         openEvidence: {
           "acme/new": { prs: { underCap: true, numbers: [7] } },
           "acme/old": { prs: { underCap: true, numbers: [] } },
+          "acme/capped": { prs: { underCap: false, numbers: [9] } },
         },
       }, 500);
       store.setCursor("github:last_scan", {
@@ -1049,6 +1087,7 @@ describe("github status report", () => {
         openEvidence: {
           "acme/new": { prs: { underCap: true, numbers: [] } },
           "acme/old": { prs: { underCap: true, numbers: [8] } },
+          "acme/capped": { prs: { underCap: true, numbers: [] } },
         },
       }, 100);
       const view = buildGithubStatus(store);
@@ -1056,6 +1095,8 @@ describe("github status report", () => {
         view.dispositions.find((row) => row.repo === repo && row.targetRef === targetRef)?.remoteClose;
       expect(closeOf("acme/new", "pr#7")).toBe("미확인");
       expect(closeOf("acme/old", "pr#8")).toBe("종료확인");
+      expect(closeOf("acme/capped", "pr#9")).toBe("미확인");
+      expect(closeOf("acme/capped", "pr#10")).toBe("종료확인");
     } finally {
       store.close();
     }

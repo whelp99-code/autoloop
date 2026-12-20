@@ -251,6 +251,18 @@ export function retryableDedupeKey(
   return key;
 }
 
+/** Marks a blocked item that may run again once its hold is gone. Owner decisions, closed issues and merged PRs do not get it. */
+export const HELD_PREFIX = "Held until released: ";
+
+/** Queue an item again if only a hold stopped it. Call it once the scan has found the target actionable. */
+function releaseHeld(store: AutoloopStore, dedupeKey: string, now: number): string {
+  const item = store.findByDedupeKey(dedupeKey);
+  if (item?.state === "blocked" && item.resultSummary?.startsWith(HELD_PREFIX)) {
+    store.requeueDeferredWorkItem(item.id, now, "Hold released", now);
+  }
+  return dedupeKey;
+}
+
 /** Block work queued before its issue or PR was held, merged, or started needing an owner decision. Running items are left alone. */
 function stopQueued(store: AutoloopStore, kind: "issue_implement" | "pr_fix", repo: string, targetRef: string, summary: string, now: number): void {
   for (const item of store.listWorkItems({ track: "github", state: "queued", limit: 1000 })) {
@@ -535,7 +547,7 @@ export async function runGitHubScan(
       const prNumbers = prRes.items.map((pr) => pr.number);
       openEvidence[repoCfg.repo] = {
         ...openEvidence[repoCfg.repo],
-        prs: prRes.items.length < 20 ? { underCap: true, numbers: prNumbers } : { underCap: false, numbers: [] },
+        prs: prRes.items.length < 20 ? { underCap: true, numbers: prNumbers } : { underCap: false, numbers: prNumbers },
       };
       if (prRes.items.length < 20) {
         settleClosedTargets(store, repoCfg.repo, "pr#", new Set(prNumbers), now);
@@ -601,7 +613,7 @@ export async function runGitHubScan(
                 labels: prLabels,
               },
         );
-        if (holdReason) stopQueued(store, "pr_fix", repoCfg.repo, `pr#${pr.number}`, `PR is held: ${holdReason}`, now);
+        if (holdReason) stopQueued(store, "pr_fix", repoCfg.repo, `pr#${pr.number}`, `${HELD_PREFIX}${holdReason}`, now);
         const readinessGap = readinessBlocksAutoFix(readiness, pr);
         const unresolvedCount = readiness?.ok ? readiness.unresolvedThreadCount : 0;
         const codexState = readiness?.ok ? readiness.codexReviewState : "absent";
@@ -678,13 +690,17 @@ export async function runGitHubScan(
 
           const res = store.enqueueWorkItem(
             {
-              dedupeKey: retryableDedupeKey(
+              dedupeKey: releaseHeld(
                 store,
-                `gh:pr_fix:${repoCfg.repo}#${pr.number}:${pr.headRefOid.slice(0, 12)}${
-                  aiBlockedReason ? `:ai-${createHash("sha1").update(aiBlockedReason).digest("hex").slice(0, 8)}` : ""
-                }${approvedSuffix}`,
+                retryableDedupeKey(
+                  store,
+                  `gh:pr_fix:${repoCfg.repo}#${pr.number}:${pr.headRefOid.slice(0, 12)}${
+                    aiBlockedReason ? `:ai-${createHash("sha1").update(aiBlockedReason).digest("hex").slice(0, 8)}` : ""
+                  }${approvedSuffix}`,
+                  now,
+                  retryCooldownMs,
+                ),
                 now,
-                retryCooldownMs,
               ),
               track: "github",
               kind: localAvailable ? "pr_fix" : "pr_inspect",
@@ -905,7 +921,7 @@ export async function runGitHubScan(
         ...openEvidence[repoCfg.repo],
         issues: issuesRes.items.length < 100
           ? { underCap: true, numbers: issueNumbers }
-          : { underCap: false, numbers: [] },
+          : { underCap: false, numbers: issueNumbers },
       };
       if (issuesRes.items.length < 100) {
         settleClosedTargets(store, repoCfg.repo, "issue#", new Set(issueNumbers), now);
@@ -917,7 +933,7 @@ export async function runGitHubScan(
         const issueOwnerKey = `gh:issue_owner:${repoCfg.repo}#${issue.number}`;
         if (isDeferredIssue(issue.title, labels)) {
           settleOwnerDecision(store, issueOwnerKey, "hold", now);
-          stopQueued(store, "issue_implement", repoCfg.repo, `issue#${issue.number}`, "Issue is deferred or held", now);
+          stopQueued(store, "issue_implement", repoCfg.repo, `issue#${issue.number}`, `${HELD_PREFIX}issue is deferred or held`, now);
           continue;
         }
         const issueApproved = labels.includes(OWNER_APPROVED_LABEL);
@@ -1024,11 +1040,15 @@ export async function runGitHubScan(
         const isPriorityBug = labels.some((l) => l.includes("bug") || l.includes("auto") || l.includes("ci"));
         const res = store.enqueueWorkItem(
           {
-            dedupeKey: retryableDedupeKey(
+            dedupeKey: releaseHeld(
               store,
-              `gh:issue_impl:${repoCfg.repo}#${issue.number}${issueApproved ? ":approved" : ""}`,
+              retryableDedupeKey(
+                store,
+                `gh:issue_impl:${repoCfg.repo}#${issue.number}${issueApproved ? ":approved" : ""}`,
+                now,
+                retryCooldownMs,
+              ),
               now,
-              retryCooldownMs,
             ),
             track: "github",
             kind: "issue_implement",
