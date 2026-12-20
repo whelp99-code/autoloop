@@ -636,7 +636,7 @@ export class AutoloopOrchestrator {
       if (
         decision.reason === "ai_review_blocked" &&
         readiness.headRefOid &&
-        !/unparseable|ai reviewer failed/i.test(aiReviewReason ?? "")
+        !/unparseable|ai reviewer failed|timed out after|exit 124/i.test(aiReviewReason ?? "")
       ) {
         this.deps.store.setCursor(
           `gh:ai_block:${item.repo}#${prNum}`,

@@ -546,7 +546,7 @@ async function runWorker(): Promise<number> {
                   verdict: "BLOCK" as const,
                   reason:
                     aiRes.exitCode === 124
-                      ? `AI reviewer timed out after ${reviewTimeoutMs}ms (exit 124)`
+                      ? `AI reviewer failed: timed out after ${reviewTimeoutMs}ms (exit 124)`
                       : `AI reviewer failed (exit ${aiRes.exitCode})`,
                 };
             verdicts.push(

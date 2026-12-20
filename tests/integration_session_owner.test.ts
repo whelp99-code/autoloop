@@ -862,4 +862,103 @@ describe("integration-session owner hold", () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  test("an AI reviewer timeout is not stored as a code-fix block and is not a merge pass", async () => {
+    const root = mkdtempSync(join(tmpdir(), "al-iso-ai-timeout-"));
+    const cfg = loadConfig();
+    cfg.dbPath = join(root, "bridge.sqlite");
+    cfg.stateDir = root;
+    cfg.github.autoMerge = true;
+    cfg.agentBackend.dryDispatch = false;
+    cfg.github.repos = [{ repo: REPO, localPath: "", testCommand: "", defaultBranch: "main" }];
+    const store = new AutoloopStore(cfg.dbPath);
+    const head = "abc123abc123abc123abc123abc123abc123abc1";
+    const gh = new GhAdapter(cfg, {
+      async exec(args) {
+        if (args[0] === "api" && args[1] === "graphql") {
+          return {
+            exitCode: 0,
+            stderr: "",
+            stdout: JSON.stringify({
+              data: {
+                repository: {
+                  mergeCommitAllowed: true,
+                  squashMergeAllowed: true,
+                  rebaseMergeAllowed: false,
+                  pullRequest: {
+                    number: 7,
+                    title: "Fix parser",
+                    body: "",
+                    url: "https://github.com/whelp99-code/demo/pull/7",
+                    state: "OPEN",
+                    isDraft: false,
+                    baseRefName: "main",
+                    headRefName: "fix/parser",
+                    headRefOid: head,
+                    mergeable: "MERGEABLE",
+                    mergeStateStatus: "CLEAN",
+                    reviewDecision: "APPROVED",
+                    reviewThreads: { nodes: [], pageInfo: { hasNextPage: false } },
+                    comments: { nodes: [], pageInfo: { hasPreviousPage: false } },
+                    commits: { nodes: [{ commit: { oid: head, statusCheckRollup: null } }] },
+                  },
+                },
+              },
+            }),
+          };
+        }
+        return { exitCode: 1, stderr: "no writes", stdout: "" };
+      },
+    });
+    const item = store.enqueueWorkItem({
+      dedupeKey: "ai-timeout-inspect",
+      track: "github",
+      kind: "pr_inspect",
+      source: "github",
+      repo: REPO,
+      targetRef: "pr#7",
+      headSha: head,
+      title: "[PR Inspect] #7",
+      description: "timeout",
+      payload: { prNumber: 7 },
+      priority: 55,
+    }, 1).item;
+    const receipt = join(root, "receipt.json");
+    const { writeFileSync } = await import("node:fs");
+    writeFileSync(receipt, JSON.stringify({
+      details: {
+        aiReviewVerdict: "BLOCK",
+        aiReviewReason: "AI reviewer timed out after 120000ms (exit 124)",
+        localVerifyPassed: true,
+      },
+    }));
+    const orch = new AutoloopOrchestrator({
+      config: cfg as AutoloopConfig,
+      store,
+      hc: { runBg: async () => ({ ok: true, stdout: "", stderr: "" }) } as unknown as HcAdapter,
+      hide: {} as HideAdapter,
+      gh,
+      slack: {} as SlackReadAdapter,
+      health: {} as SystemdHealthAdapter,
+    });
+    try {
+      const result = await (orch as unknown as {
+        maybeAutoMergeVerifiedPr: (params: unknown) => Promise<{ action: string; summary: string }>;
+      }).maybeAutoMergeVerifiedPr({
+        run: { runId: "run_timeout", backend: "hc", status: "succeeded" },
+        item,
+        outcome: "completed",
+        summary: "reviewed",
+        excerpt: "AUTOLOOP_VERIFY: BLOCK - AI reviewer timed out after 120000ms (exit 124)",
+        receiptJsonPath: receipt,
+        now: 50,
+      });
+      expect(result.action).not.toBe("merged");
+      expect(result.summary).toContain("ai_review_blocked");
+      expect(store.getCursor(`gh:ai_block:${REPO}#7`)).toBeNull();
+    } finally {
+      store.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
