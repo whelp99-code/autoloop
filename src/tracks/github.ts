@@ -245,7 +245,7 @@ export function retryableDedupeKey(
   return key;
 }
 
-/** Close a pending `[대표 결정]` record once the owner approved (label) or put the item on hold. */
+/** Block implements queued before the issue was held or started needing an owner decision. Running ones are left alone. */
 function stopQueuedIssueImplements(store: AutoloopStore, repo: string, issueNumber: number, summary: string, now: number): void {
   const targetRef = `issue#${issueNumber}`;
   for (const item of store.listWorkItems({ track: "github", state: "queued", limit: 1000 })) {
@@ -254,6 +254,7 @@ function stopQueuedIssueImplements(store: AutoloopStore, repo: string, issueNumb
   }
 }
 
+/** Close a pending `[대표 결정]` record once the owner approved (label) or put the item on hold. */
 function settleOwnerDecision(store: AutoloopStore, dedupeKey: string, outcome: "approved" | "hold", now: number): void {
   const pending = store.findByDedupeKey(dedupeKey);
   if (!pending || pending.state !== "blocked") return;
