@@ -217,6 +217,17 @@ export class AutoloopOrchestrator {
   /** Re-read the PR immediately before Hide/HC. A failed inspect or a hold means do not start implementation. */
   private async refusePrFixBeforeImplementation(item: WorkItem, now: number): Promise<boolean> {
     const prNum = typeof item.payload.prNumber === "number" ? item.payload.prNumber : null;
+    const cooldownMs = (this.deps.config.github.failedRetryCooldownHours ?? 6) * 3600_000;
+    const refuseTemporary = (reason: string): boolean => {
+      this.deps.store.finishWorkItem(
+        item.id,
+        "failed",
+        { summary: `pr_fix refused before Hide/HC: ${reason}`, nextRetryAt: now + cooldownMs },
+        now,
+      );
+      this.deps.store.audit("pr.fix_refused", item.id, { repo: item.repo, prNumber: prNum, reason }, now);
+      return true;
+    };
     if (!item.repo || prNum == null) {
       const reason = "pr_inspect_failed:missing_target";
       this.deps.store.finishWorkItem(item.id, "blocked", { summary: `pr_fix refused before Hide/HC: ${reason}` }, now);
@@ -227,11 +238,9 @@ export class AutoloopOrchestrator {
     try {
       readiness = await this.deps.gh.inspectPrMergeReadiness(item.repo, prNum);
     } catch (err) {
-      const reason = `pr_inspect_failed:${err instanceof Error ? err.message : String(err)}`;
-      this.deps.store.finishWorkItem(item.id, "blocked", { summary: `pr_fix refused before Hide/HC: ${reason}` }, now);
-      this.deps.store.audit("pr.fix_refused", item.id, { repo: item.repo, prNumber: prNum, reason }, now);
-      return true;
+      return refuseTemporary(`pr_inspect_failed:${err instanceof Error ? err.message : String(err)}`);
     }
+    if (!readiness.ok) return refuseTemporary(prFixStartHold(readiness) ?? "pr_inspect_failed:unknown");
     const reason = prFixStartHold(readiness);
     if (!reason) return false;
     this.deps.store.finishWorkItem(item.id, "blocked", { summary: `pr_fix refused before Hide/HC: ${reason}` }, now);

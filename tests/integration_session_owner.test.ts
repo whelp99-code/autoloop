@@ -338,7 +338,7 @@ describe("integration-session owner hold", () => {
       expect(store.listAudits({ eventType: "pr.fix_refused", limit: 10 }).some((row) => row.refId === stale.id)).toBe(true);
 
       const downItem = items.find((item) => item.targetRef === "pr#109" && item.kind === "pr_fix");
-      expect(store.getWorkItem(downItem!.id)?.state).toBe("blocked");
+      expect(store.getWorkItem(downItem!.id)?.state).toBe("failed");
       expect(store.getWorkItem(downItem!.id)?.resultSummary).toContain("pr_inspect_failed:");
       expect(
         store.listWorkItems({ track: "github", limit: 50 }).filter((item) => item.targetRef === "pr#109").map((item) => item.kind),
@@ -414,7 +414,7 @@ describe("integration-session owner hold", () => {
       });
       const result = await orch.dispatchQueuedItems(true, 20);
       expect(result.dispatched).toBe(0);
-      expect(store.getWorkItem(item.id)?.state).toBe("blocked");
+      expect(store.getWorkItem(item.id)?.state).toBe("failed");
       expect(store.getWorkItem(item.id)?.resultSummary).toContain("pr_inspect_failed:down");
       expect(hideCalls).toEqual([]);
       expect(hcCalls).toEqual([]);
@@ -659,6 +659,204 @@ describe("integration-session owner hold", () => {
       expect(result.dispatched).toBe(1);
       expect(hideCalls).toEqual(["spawn"]);
       expect(store.getWorkItem(fresh!.id)?.state).toBe("running");
+    } finally {
+      store.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("a temporary pr_fix inspect failure is retried after cooldown and refused until inspect succeeds", async () => {
+    const root = mkdtempSync(join(tmpdir(), "al-iso-pr-retry-"));
+    const repoDir = join(root, "repo");
+    mkdirSync(repoDir, { recursive: true });
+    const cfg = loadConfig();
+    cfg.dbPath = join(root, "bridge.sqlite");
+    cfg.stateDir = root;
+    cfg.maxConcurrentExecutions = 1;
+    cfg.agentBackend.dryDispatch = false;
+    cfg.agentBackend.hidePreferredWhenConnected = true;
+    cfg.github.autoImplementIssues = false;
+    cfg.github.promoteSafeDrafts = false;
+    cfg.github.hideMissionForPrFix = false;
+    cfg.github.failedRetryCooldownHours = 6;
+    cfg.github.maxNewTasksPerScan = 10;
+    cfg.github.repos = [{ repo: REPO, localPath: repoDir, testCommand: "bun test", defaultBranch: "main" }];
+    const store = new AutoloopStore(cfg.dbPath);
+    const head = "abc123abc123abc123abc123abc123abc123abc1";
+    let inspectUp = false;
+    const gh = new GhAdapter(cfg, {
+      async exec(args) {
+        if (args[0] === "pr" && args[1] === "list" && !args.includes("merged")) {
+          return {
+            exitCode: 0,
+            stderr: "",
+            stdout: JSON.stringify([{
+              number: 7,
+              title: "Fix parser",
+              url: "https://github.com/whelp99-code/demo/pull/7",
+              isDraft: false,
+              headRefName: "fix/parser",
+              headRefOid: head,
+              baseRefName: "main",
+              mergeable: "MERGEABLE",
+              reviewDecision: "",
+              updatedAt: "2026-12-19T00:00:00Z",
+              labels: [],
+              body: "",
+              statusCheckRollup: [{ name: "ci", conclusion: "FAILURE" }],
+            }]),
+          };
+        }
+        if (args[0] === "issue" && args[1] === "list") return { exitCode: 0, stderr: "", stdout: "[]" };
+        if (args[0] === "api" && args[1] === "graphql") {
+          if (!inspectUp) throw new Error("inspect down");
+          return {
+            exitCode: 0,
+            stderr: "",
+            stdout: JSON.stringify({
+              data: {
+                repository: {
+                  mergeCommitAllowed: true,
+                  squashMergeAllowed: true,
+                  rebaseMergeAllowed: false,
+                  pullRequest: {
+                    number: 7,
+                    title: "Fix parser",
+                    body: "",
+                    url: "https://github.com/whelp99-code/demo/pull/7",
+                    state: "OPEN",
+                    isDraft: false,
+                    baseRefName: "main",
+                    headRefName: "fix/parser",
+                    headRefOid: head,
+                    mergeable: "MERGEABLE",
+                    mergeStateStatus: "CLEAN",
+                    reviewDecision: null,
+                    reviewThreads: { nodes: [], pageInfo: { hasNextPage: false } },
+                    comments: { nodes: [], pageInfo: { hasPreviousPage: false } },
+                    commits: { nodes: [{ commit: { oid: head, statusCheckRollup: null } }] },
+                  },
+                },
+              },
+            }),
+          };
+        }
+        if (args[0] === "api" || args[0] === "run" || (args[0] === "pr" && args.includes("merged"))) {
+          return { exitCode: 0, stderr: "", stdout: "[]" };
+        }
+        return { exitCode: 1, stderr: "unexpected", stdout: "" };
+      },
+    });
+    const hideCalls: string[] = [];
+    const hide = {
+      pickRegisteredCwd: () => {
+        hideCalls.push("pick");
+        return repoDir;
+      },
+      hasOpenMissionForProject: () => ({ open: false, missionIds: [] }),
+      listLiveAgentNames: async () => ({ names: new Set<string>() }),
+      spawnAgent: async () => {
+        hideCalls.push("spawn");
+        return { ok: true, agentId: "h-pr" };
+      },
+    } as unknown as HideAdapter;
+    const hc = { runBg: async () => ({ ok: true, stdout: "", stderr: "" }) } as unknown as HcAdapter;
+    const orch = () => new AutoloopOrchestrator({
+      config: cfg as AutoloopConfig,
+      store,
+      hc,
+      hide,
+      gh,
+      slack: {} as SlackReadAdapter,
+      health: {} as SystemdHealthAdapter,
+    });
+    try {
+      const t0 = 5_000_000;
+      const first = store.enqueueWorkItem({
+        dedupeKey: `gh:pr_fix:${REPO}#7:${head.slice(0, 12)}`,
+        track: "github",
+        kind: "pr_fix",
+        source: "github",
+        repo: REPO,
+        targetRef: "pr#7",
+        headSha: head,
+        title: "[PR Fix] #7",
+        description: "inspect will fail",
+        payload: { prNumber: 7, preferHide: true },
+        priority: 85,
+      }, t0).item;
+      expect((await orch().dispatchQueuedItems(true, t0 + 1)).dispatched).toBe(0);
+      expect(store.getWorkItem(first.id)?.state).toBe("failed");
+      expect(hideCalls).toEqual([]);
+      expect((await orch().dispatchQueuedItems(true, t0 + 2)).dispatched).toBe(0);
+      expect((await runGitHubScan(cfg, store, gh, t0 + 3_600_000, true)).enqueued).toBe(0);
+      expect((await runGitHubScan(cfg, store, gh, t0 + 7 * 3_600_000, true)).enqueued).toBe(1);
+      const retry = store.findByDedupeKey(`gh:pr_fix:${REPO}#7:${head.slice(0, 12)}:retry1`);
+      expect(retry?.state).toBe("queued");
+      expect((await orch().dispatchQueuedItems(true, t0 + 7 * 3_600_000 + 1)).dispatched).toBe(0);
+      expect(store.getWorkItem(retry!.id)?.state).toBe("failed");
+      expect(hideCalls).toEqual([]);
+      inspectUp = true;
+      store.finishWorkItem(retry!.id, "queued", { summary: "inspect recovered" }, t0 + 8 * 3_600_000);
+      expect((await orch().dispatchQueuedItems(true, t0 + 8 * 3_600_000 + 1)).dispatched).toBe(1);
+      expect(hideCalls).toContain("spawn");
+    } finally {
+      store.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("an owner-approved issue implement is queued again after a failed lookup cooldown", async () => {
+    const root = mkdtempSync(join(tmpdir(), "al-iso-issue-retry-"));
+    const repoDir = join(root, "repo");
+    mkdirSync(repoDir, { recursive: true });
+    const cfg = loadConfig();
+    cfg.dbPath = join(root, "bridge.sqlite");
+    cfg.stateDir = root;
+    cfg.github.autoImplementIssues = true;
+    cfg.github.promoteSafeDrafts = false;
+    cfg.github.failedRetryCooldownHours = 6;
+    cfg.github.maxNewTasksPerScan = 10;
+    cfg.github.repos = [{ repo: REPO, localPath: repoDir, testCommand: "bun test", defaultBranch: "main" }];
+    const store = new AutoloopStore(cfg.dbPath);
+    const gh = new GhAdapter(cfg, {
+      async exec(args) {
+        if (args[0] === "pr" && args[1] === "list") return { exitCode: 0, stderr: "", stdout: "[]" };
+        if (args[0] === "issue" && args[1] === "list") {
+          return {
+            exitCode: 0,
+            stderr: "",
+            stdout: JSON.stringify([{
+              number: 31,
+              title: "Needs implementation",
+              url: "https://github.com/whelp99-code/demo/issues/31",
+              updatedAt: "2026-12-19T00:00:00Z",
+              labels: [{ name: "owner-approved" }],
+            }]),
+          };
+        }
+        if (args[0] === "api" || args[0] === "run") return { exitCode: 0, stderr: "", stdout: "[]" };
+        return { exitCode: 1, stderr: "unexpected", stdout: "" };
+      },
+    });
+    try {
+      const t0 = 9_000_000;
+      const failed = store.enqueueWorkItem({
+        dedupeKey: `gh:issue_impl:${REPO}#31:approved`,
+        track: "github",
+        kind: "issue_implement",
+        source: "github",
+        repo: REPO,
+        targetRef: "issue#31",
+        title: "[Issue Implement] #31",
+        description: "lookup failed",
+        payload: { issueNumber: 31, preferHide: true },
+        priority: 65,
+      }, t0).item;
+      store.finishWorkItem(failed.id, "failed", { summary: "issue_implement refused: lookup_failed:down", nextRetryAt: t0 + 6 * 3_600_000 }, t0 + 1);
+      expect((await runGitHubScan(cfg, store, gh, t0 + 3_600_000, true)).enqueued).toBe(0);
+      expect((await runGitHubScan(cfg, store, gh, t0 + 7 * 3_600_000, true)).enqueued).toBe(1);
+      expect(store.findByDedupeKey(`gh:issue_impl:${REPO}#31:approved:retry1`)?.state).toBe("queued");
     } finally {
       store.close();
       rmSync(root, { recursive: true, force: true });
