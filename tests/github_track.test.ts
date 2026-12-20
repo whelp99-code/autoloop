@@ -1610,4 +1610,20 @@ describe("review follow-ups", () => {
     expect(prFixRefusalOutcome("blocked_integration_session_owner")).toBe("blocked");
   });
 
+  test("a real AI block is kept when Codex review is unavailable", () => {
+    const decision = evaluatePrAutoMergeEligibility(makeReadiness({
+      body: "ordinary change",
+      codexReviewState: "unavailable",
+      codexHasUnresolvedFindings: false,
+    }), {
+      expectedHeadSha: "e7d47d9571f439f6785faa5b9d11af73112064ee",
+      hasLocalTestCommand: false,
+      localVerifyPassed: true,
+      aiReviewVerdict: "BLOCK",
+      aiReviewRequired: true,
+    });
+    expect(decision.eligible).toBe(false);
+    expect(decision.reason).toBe("ai_review_blocked");
+    expect(decision.mergeMethod).toBeNull();
+  });
 });

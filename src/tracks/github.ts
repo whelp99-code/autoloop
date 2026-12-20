@@ -393,6 +393,9 @@ export function evaluatePrAutoMergeEligibility(
   if (details.codexHasUnresolvedFindings || details.codexReviewState === "unresolved") {
     return reject("codex_unresolved_findings");
   }
+  if (details.codexReviewState === "unavailable" && opts.aiReviewVerdict === "BLOCK") {
+    return reject("ai_review_blocked");
+  }
   if (details.codexReviewState === "unavailable" && opts.aiReviewVerdict !== "PASS" && !opts.deferIndependentReview) {
     return reject("codex_review_unavailable");
   }
