@@ -90,6 +90,7 @@ async function runCase(input: {
   title?: string;
   withGit?: boolean;
   testCommand?: string;
+  currentTestCommand?: string;
   mismatch?: boolean;
   marker?: string;
 }): Promise<{ outcome: string; reason: string | null; headCheck: string | null; readyCalls: number; verified: boolean }> {
@@ -131,7 +132,12 @@ async function runCase(input: {
         reportsDir: join(stateDir, "reports"),
         syncToHideMemory: false,
       },
-      github: { ghBin: writeGh(dir, fixturePath, logPath), autoMerge: false, autoExecuteWorkers: false },
+      github: {
+        ghBin: writeGh(dir, fixturePath, logPath),
+        autoMerge: false,
+        autoExecuteWorkers: false,
+        ...(input.currentTestCommand ? { repos: [{ repo: "fixture/repo", localPath: "", testCommand: input.currentTestCommand, defaultBranch: "main" }] } : {}),
+      },
       hub: { aiWorkerEnabled: false, cwd: dir, plannerBin: join(dir, "missing-planner") },
     }),
   );
@@ -180,6 +186,15 @@ async function runCase(input: {
     verified: input.marker ? existsSync(input.marker) : false,
   };
 }
+
+test("a queued inspection runs the repo's current test command instead of the one saved with it", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "promo-marker-"));
+  temps.push(dir);
+  const marker = join(dir, "ran");
+  const result = await runCase({ name: "current-command", kind: "pr_inspect", withGit: true, testCommand: "false", currentTestCommand: `touch ${marker}`, marker });
+  expect(result.verified).toBe(true);
+  expect(result.outcome).toBe("completed");
+});
 
 const refusals = [
   { name: "closed", state: "CLOSED" as const, reason: "pr_not_open", outcome: "not-completed" },

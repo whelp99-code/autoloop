@@ -33,7 +33,32 @@ export function repoNodeBinDir(repoDir: string, nvmVersionsDir = NVM_VERSIONS_DI
       if (binDir) return binDir;
     }
   }
-  return null;
+  return enginesNodeBin(repoDir, nvmVersionsDir);
+}
+
+/** Newest installed Node inside package.json `engines.node`, for repos without a version file. */
+function enginesNodeBin(repoDir: string, nvmVersionsDir: string): string | null {
+  const manifest = join(repoDir, "package.json");
+  if (!existsSync(manifest) || !existsSync(nvmVersionsDir)) return null;
+  let range: unknown;
+  try {
+    range = (JSON.parse(readFileSync(manifest, "utf-8")) as { engines?: { node?: unknown } }).engines?.node;
+  } catch {
+    return null; // A PR can carry a broken manifest; its own check reports that.
+  }
+  if (typeof range !== "string") return null;
+  const versions = readdirSync(nvmVersionsDir)
+    .map((entry) => entry.replace(/^v/, ""))
+    .filter((v) => /^\d+\.\d+\.\d+$/.test(v) && Bun.semver.satisfies(v, range) && existsSync(join(nvmVersionsDir, `v${v}`, "bin", "node")))
+    .sort(Bun.semver.order);
+  const newest = versions[versions.length - 1];
+  return newest ? join(nvmVersionsDir, `v${newest}`, "bin") : null;
+}
+
+export function installedNodeMajors(nvmVersionsDir = NVM_VERSIONS_DIR): number[] {
+  if (!existsSync(nvmVersionsDir)) return [];
+  const majors = readdirSync(nvmVersionsDir).map((entry) => Number(/^v(\d+)\./.exec(entry)?.[1] ?? 0));
+  return [...new Set(majors)].filter((major) => major > 0).sort((a, b) => a - b);
 }
 
 /** Lockfile-exact install for a fresh JS worktree, or null when dependencies are present or the repo is not JS. */
@@ -46,7 +71,7 @@ export function dependencyInstallCommand(repoDir: string): string | null {
   return null;
 }
 
-export function pathWithRepoNode(repoDir: string, basePath = process.env.PATH ?? ""): string {
-  const binDir = repoNodeBinDir(repoDir);
+export function pathWithRepoNode(repoDir: string, basePath = process.env.PATH ?? "", nodeMajor?: number): string {
+  const binDir = nodeMajor ? resolveMajorNodeBin(String(nodeMajor), NVM_VERSIONS_DIR) : repoNodeBinDir(repoDir);
   return binDir ? `${binDir}:${basePath}` : basePath;
 }
