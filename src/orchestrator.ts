@@ -8,6 +8,17 @@ import type { SlackReadAdapter } from "./adapters/slack.ts";
 import type { SystemdHealthAdapter } from "./adapters/systemd.ts";
 import { getConfigFilesMtimeMs, reloadConfigIfChanged } from "./config.ts";
 import { maybeWriteDailyDigest } from "./digest.ts";
+import {
+  failureSignature,
+  fixPrBody,
+  HOLD_POLL_MS,
+  recordVerificationFailure,
+  recordVerificationPass,
+  settleDiagnosis,
+  verificationHold,
+  withRepoTestEnv,
+  type DiagnosisResult,
+} from "./failure-loop.ts";
 import { ensureHubSession } from "./hub.ts";
 import { repoNodeBinDir } from "./node-runtime.ts";
 import {
@@ -206,7 +217,12 @@ const KIND_HARD_TIMEOUT_MS: Readonly<Record<string, number>> = {
   pr_promote: 600_000,
   pr_inspect: 900_000,
   pr_fix: 1_800_000,
+  // One default-branch run plus two experiments, each with a fresh install.
+  failure_diagnosis: 5_400_000,
 };
+
+/** Settings PRs go to autoloop's own repo, which the GitHub track does not scan, so nothing merges them automatically. */
+const AUTOLOOP_REPO = "whelp99-code/autoloop";
 
 export function getKindHardTimeoutMs(kind: string): number {
   return KIND_HARD_TIMEOUT_MS[kind] ?? 900_000;
@@ -359,6 +375,7 @@ export class AutoloopOrchestrator {
       const prNum = typeof item.payload.prNumber === "number" ? item.payload.prNumber : null;
       const baseRef = repoCfg.defaultBranch || "main";
       let targetRev = "HEAD";
+      if (item.kind === "failure_diagnosis") await this.runGit(localRepo, ["fetch", "-q", "origin", baseRef]);
       const originBaseCheck = await this.runGit(localRepo, ["rev-parse", "--verify", `origin/${baseRef}`]);
       if (originBaseCheck.exitCode === 0) {
         targetRev = `origin/${baseRef}`;
@@ -738,6 +755,74 @@ export class AutoloopOrchestrator {
     };
   }
 
+  private readReceiptDetails(receiptJsonPath: string | null): Record<string, unknown> {
+    if (!receiptJsonPath || !existsSync(receiptJsonPath)) return {};
+    try {
+      return (JSON.parse(readFileSync(receiptJsonPath, "utf-8")) as { details?: Record<string, unknown> }).details ?? {};
+    } catch {
+      return {}; // Hide receipts are markdown.
+    }
+  }
+
+  /** Feed a PR verification result to the repeated-failure loop. True means its repo is stopped. */
+  private trackVerification(
+    item: WorkItem,
+    outcome: "completed" | "blocked" | "failed",
+    summary: string,
+    evidencePath: string | null,
+    details: Record<string, unknown>,
+    now: number,
+  ): boolean {
+    const repoCfg = item.kind === "pr_inspect" ? findRepoConfig(this.deps.config, item.repo) : null;
+    if (!repoCfg) return false;
+    if (details.localVerifyPassed === true) {
+      recordVerificationPass(this.deps.config, this.deps.store, repoCfg, item, now);
+      return false;
+    }
+    if (outcome !== "failed") return false;
+    const evidence = evidencePath && existsSync(evidencePath) ? readFileSync(evidencePath, "utf-8") : "";
+    const signature = failureSignature(summary, evidence);
+    return signature ? recordVerificationFailure(this.deps.config, this.deps.store, repoCfg, item, signature, now) : false;
+  }
+
+  private async finishDiagnosis(item: WorkItem, details: Record<string, unknown>, now: number): Promise<void> {
+    const repoCfg = findRepoConfig(this.deps.config, item.repo);
+    if (!repoCfg) return;
+    const result = (details.diagnosis as DiagnosisResult | undefined) ?? null;
+    const described = { ...item, payload: { ...item.payload, github: details.github } };
+    const fixPr = result?.fix ? await this.openTestEnvPr(repoCfg.repo, described, result) : null;
+    settleDiagnosis(this.deps.config, this.deps.store, repoCfg, item, result, fixPr, now);
+  }
+
+  /** Put a confirmed environment fix on a new branch of autoloop's settings and open a PR for the owner. */
+  private async openTestEnvPr(repo: string, item: WorkItem, result: DiagnosisResult): Promise<{ url?: string; error?: string }> {
+    const root = this.deps.config.workspaceRoot;
+    const branch = `autoloop/test-env-${repo.split("/")[1]}-${item.id.slice(-6)}`;
+    const checkout = join(this.deps.config.stateDir, "worktrees", `${item.id}-settings`);
+    const file = join("config", "autoloop.default.json");
+    const git = async (dir: string, ...args: string[]) => {
+      const res = await this.runGit(dir, args);
+      if (res.exitCode !== 0) throw new Error(`git ${args[0]}: ${(res.stderr || res.stdout).trim().slice(0, 200)}`);
+    };
+    try {
+      await git(root, "fetch", "-q", "origin", "main");
+      await git(root, "worktree", "add", "-q", "--no-track", "-b", branch, checkout, "origin/main");
+      try {
+        const path = join(checkout, file);
+        writeFileSync(path, withRepoTestEnv(readFileSync(path, "utf-8"), repo, result.fix ?? {}), "utf-8");
+        const title = `fix(config): ${repo.split("/")[1]} PR 검사 환경 수정`;
+        await git(checkout, "commit", "-q", "-m", title, "--", file);
+        await git(checkout, "push", "-q", "origin", branch);
+        const pr = await this.deps.gh.createPr(AUTOLOOP_REPO, { base: "main", head: branch, title, body: fixPrBody(repo, item, result) });
+        return pr.ok ? { url: pr.url } : { error: pr.error };
+      } finally {
+        await this.runGit(root, ["worktree", "remove", "--force", checkout]);
+      }
+    } catch (err) {
+      return { error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
   private async finalizeRunOutcome(params: {
     run: WorkRun;
     item: WorkItem;
@@ -752,9 +837,11 @@ export class AutoloopOrchestrator {
   }): Promise<{ completed: number; failed: number; blocked: number }> {
     const { run, item, outcome, summary, excerpt, exitCode, evidencePath, now, hideConnectedAct } = params;
     await this.pruneCleanWorktree(item, run.worktreePath, item.branchName);
+    const receiptDetails = this.readReceiptDetails(params.receiptJsonPath ?? null);
+    const stopped = this.trackVerification(item, outcome, summary, evidencePath, receiptDetails, now);
 
-    if (outcome === "failed" && item.attempts < item.maxAttempts) {
-      const retryAt = now + Math.min(300_000, 30_000 * item.attempts);
+    if (outcome === "failed" && (stopped || item.attempts < item.maxAttempts)) {
+      const retryAt = now + (stopped ? HOLD_POLL_MS : Math.min(300_000, 30_000 * item.attempts));
       this.deps.store.updateRun(run.runId, {
         status: "failed",
         exitCode,
@@ -765,7 +852,7 @@ export class AutoloopOrchestrator {
       this.deps.store.finishWorkItem(
         item.id,
         "queued",
-        { summary: `${summary} (retrying)`, evidencePath, nextRetryAt: retryAt },
+        { summary: `${summary} (${stopped ? "stopped: repeated failure" : "retrying"})`, evidencePath, nextRetryAt: retryAt },
         now,
       );
       return { completed: 0, failed: 1, blocked: 0 };
@@ -812,6 +899,7 @@ export class AutoloopOrchestrator {
       { summary: finalSummary, evidencePath },
       now,
     );
+    if (item.kind === "failure_diagnosis") await this.finishDiagnosis(item, receiptDetails, now);
 
     if (finalOutcome === "completed") {
       this.moveBacklogFile(item, "doneDir");
@@ -1098,6 +1186,9 @@ export class AutoloopOrchestrator {
             completed += counts.completed;
             failed += counts.failed;
             blocked += counts.blocked;
+          } else if (item.kind === "failure_diagnosis") {
+            // Runs longer than one lease; without this the item would be handed out a second time.
+            this.deps.store.extendWorkItemLease(item.id, this.deps.config.leaseSeconds, now);
           }
           continue;
         }
@@ -1185,6 +1276,13 @@ export class AutoloopOrchestrator {
           );
           continue;
         }
+      }
+
+      const verifyRepo = leased.kind === "pr_inspect" ? findRepoConfig(this.deps.config, leased.repo) : null;
+      const hold = verifyRepo ? verificationHold(this.deps.config, this.deps.store, verifyRepo, leased, now) : null;
+      if (hold) {
+        this.deps.store.requeueDeferredWorkItem(leased.id, now + HOLD_POLL_MS, hold, now);
+        continue;
       }
 
       const receiptsDir = join(this.deps.config.stateDir, "receipts");

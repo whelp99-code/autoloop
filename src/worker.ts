@@ -5,11 +5,20 @@ import { HcAdapter } from "./adapters/hc.ts";
 import { redactHideSecrets } from "./adapters/hide.ts";
 import { boundedAiReviewTimeoutMs, runAiCliPrompt, stripOmoBalanceBanner } from "./ai.ts";
 import { loadConfig } from "./config.ts";
+import {
+  confirmedExperiments,
+  diagnoseFailure,
+  parseProposals,
+  proposalPrompt,
+  removableEnvNames,
+  type DiagnosisResult,
+} from "./failure-loop.ts";
 import { appendRawRecord, buildKnowledgeContextSnippet, truncateExcerpt } from "./knowledge.ts";
-import { dependencyInstallCommand, pathWithRepoNode } from "./node-runtime.ts";
+import { dependencyInstallCommand, installedNodeMajors, pathWithRepoNode } from "./node-runtime.ts";
 import { buildWorkerSandboxEnv } from "./sandbox.ts";
 import { AutoloopStore } from "./store.ts";
-import { chunkPrDiff, detectPrHoldReason, evaluatePrAutoMergeEligibility, prFixRefusal, prFixStartHold } from "./tracks/github.ts";
+import { chunkPrDiff, detectPrHoldReason, evaluatePrAutoMergeEligibility, findRepoConfig, prFixRefusal, prFixStartHold } from "./tracks/github.ts";
+import type { AutoloopConfig, TestEnv, WorkItem } from "./types.ts";
 
 interface CliArgs {
   itemId: string;
@@ -41,36 +50,30 @@ function parseArgs(argv: string[]): CliArgs {
   };
 }
 
-async function execShell(
+export async function execShell(
   command: string,
   cwd: string,
   timeoutMs = 180_000,
   maxStdout = 8000,
+  testEnv: TestEnv = {},
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
-  const proc = Bun.spawn(["bash", "-lc", command], {
+  const env = buildWorkerSandboxEnv({ pathOverride: pathWithRepoNode(cwd, process.env.PATH, testEnv.nodeMajor) });
+  for (const name of testEnv.unsetEnv ?? []) delete env[name];
+  const startedAt = Date.now();
+  // `timeout` signals the whole process group. Killing only bash leaves test children holding the output pipes, so the read below never ends.
+  const proc = Bun.spawn(["timeout", "-k", "10", String(timeoutMs / 1000), "bash", "-lc", command], {
     cwd,
-    env: buildWorkerSandboxEnv({
-      pathOverride: pathWithRepoNode(cwd),
-    }),
+    env,
     stdout: "pipe",
     stderr: "pipe",
   });
-  let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    try {
-      proc.kill();
-    } catch {
-      // ignore
-    }
-  }, timeoutMs);
 
   const [stdout, stderr, exitCode] = await Promise.all([
     new Response(proc.stdout).text(),
     new Response(proc.stderr).text(),
     proc.exited,
   ]);
-  clearTimeout(timer);
+  const timedOut = (exitCode === 124 || exitCode === 137) && Date.now() - startedAt >= timeoutMs;
   return {
     exitCode: timedOut ? 124 : exitCode,
     stdout: stdout.slice(-maxStdout),
@@ -188,6 +191,62 @@ function decideDraftPromotion(
   return { action: "promote", reason: "promote", blocker: null };
 }
 
+const DIAGNOSIS_BUDGET_MS = 45 * 60_000;
+
+/** Repeat the repo's own check on a clean default-branch checkout, changing only the environment. */
+async function runFailureDiagnosis(
+  config: AutoloopConfig,
+  store: AutoloopStore,
+  item: WorkItem,
+  cwd: string,
+): Promise<{ result: DiagnosisResult; github: string }> {
+  const repoCfg = findRepoConfig(config, item.repo);
+  if (!repoCfg?.testCommand) throw new Error(`no test command for ${item.repo}`);
+  // Every check wipes untracked files, so it must never run in a person's checkout.
+  if (!cwd.startsWith(join(config.stateDir, "worktrees") + "/")) throw new Error(`diagnosis needs its own checkout, got ${cwd}`);
+
+  const startedAt = Date.now();
+  const nodeMajors = installedNodeMajors();
+  const signature = String(item.payload.signature);
+  let github = "PR 번호가 없어 비교하지 못함";
+  if (typeof item.payload.prNumber === "number") {
+    const pr = await new GhAdapter(config).inspectPrMergeReadiness(repoCfg.repo, item.payload.prNumber);
+    github = !pr.ok
+      ? `GitHub 조회 실패: ${pr.error ?? "이유 없음"}`
+      : pr.failingChecks.length > 0
+        ? `GitHub 검사도 실패: ${pr.failingChecks.slice(0, 3).join(", ")}`
+        : `GitHub 검사 ${pr.totalChecks}건에는 실패가 없는데 autoloop 검사만 실패`;
+  }
+
+  const result = await diagnoseFailure({
+    signature,
+    currentEnv: repoCfg.testEnv ?? {},
+    nodeMajors,
+    confirmed: confirmedExperiments(store, signature),
+    hasTime: () => Date.now() - startedAt < DIAGNOSIS_BUDGET_MS,
+    check: async (env) => {
+      // Native modules are built for one Node version, so each check installs from scratch.
+      const clean = await execShell("git clean -xfdq", cwd, 120_000);
+      if (clean.exitCode !== 0) throw new Error(`git clean failed: ${clean.stderr.slice(-200)}`);
+      const install = dependencyInstallCommand(cwd);
+      if (install) {
+        const inst = await execShell(install, cwd, 600_000, 8000, env);
+        if (inst.exitCode !== 0) return { exitCode: inst.exitCode, output: `${inst.stdout}\n${inst.stderr}` };
+      }
+      const res = await execShell(repoCfg.testCommand, cwd, Math.max(60, repoCfg.testTimeoutSeconds ?? 900) * 1000, 8000, env);
+      return { exitCode: res.exitCode, output: `${res.stdout}\n${res.stderr}` };
+    },
+    propose: async (output) => {
+      if (!config.hub.aiWorkerEnabled) return [];
+      const envNames = removableEnvNames(buildWorkerSandboxEnv());
+      const prompt = proposalPrompt({ repo: repoCfg.repo, signature, github, output: sanitizeWorkerOutput(output), nodeMajors, envNames });
+      const ai = await runAiCliPrompt(config.hub.plannerBin, prompt, cwd, { allowTools: false, timeoutMs: 180_000 });
+      return ai.ok ? parseProposals(ai.output, nodeMajors, envNames) : [];
+    },
+  });
+  return { result, github };
+}
+
 async function runWorker(): Promise<number> {
   const args = parseArgs(process.argv.slice(2));
   const config = loadConfig();
@@ -301,6 +360,20 @@ async function runWorker(): Promise<number> {
         sections.push("## Step Handled (AI disabled mode)", "- Recorded structured sub-task plan.", "");
         summary = `Completed goal step '${item.title}' (non-AI mode)`;
       }
+    } else if (item.kind === "failure_diagnosis") {
+      const { result, github } = await runFailureDiagnosis(config, store, item, cwd);
+      details.diagnosis = result;
+      details.github = github;
+      summary = `${result.verdict}: ${result.cause}`;
+      sections.push(
+        "## Repeated Failure Diagnosis",
+        `- Signature: \`${String(item.payload.signature)}\``,
+        `- GitHub: ${github}`,
+        `- Default branch: exit \`${result.baseline.exitCode}\` (\`${result.baseline.signature}\`)`,
+        ...result.experiments.map((e) => `- Experiment (${e.source}) \`${JSON.stringify(e.env)}\`: exit \`${e.exitCode}\` (\`${e.signature}\`). ${e.cause}`),
+        `- Verdict: \`${result.verdict}\` ${result.cause}`,
+        "",
+      );
     } else if (item.track === "github") {
       const url = typeof item.payload.url === "string" ? item.payload.url : "";
       const repo = item.repo ?? "";
@@ -369,11 +442,12 @@ async function runWorker(): Promise<number> {
       }
       const checkoutMismatch = guardedLocalCheck && existsSync(join(cwd, ".git")) && checkoutHeadSha !== item.headSha;
 
+      const repoCfg = findRepoConfig(config, repo);
       const installCmd =
         !prFixRefused && !checkoutMismatch && testCmd && existsSync(join(cwd, ".git")) ? dependencyInstallCommand(cwd) : null;
       let installFailed = false;
       if (installCmd) {
-        const inst = await execShell(installCmd, cwd, 600_000);
+        const inst = await execShell(installCmd, cwd, 600_000, 8000, repoCfg?.testEnv);
         installFailed = inst.exitCode !== 0;
         details.installCommand = installCmd;
         details.installExitCode = inst.exitCode;
@@ -398,12 +472,11 @@ async function runWorker(): Promise<number> {
         details.localVerifyPassed = false;
         summary = `Dependency install failed (${installCmd}) on ${item.repo} ${item.targetRef}`;
       } else if (testCmd && existsSync(join(cwd, ".git"))) {
-        const repoCfg = config.github.repos.find((r) => r.repo === repo);
         const testTimeoutSec =
           typeof item.payload.testTimeoutSeconds === "number"
             ? item.payload.testTimeoutSeconds
             : (repoCfg?.testTimeoutSeconds ?? 900);
-        const testRes = await execShell(testCmd, cwd, Math.max(60, testTimeoutSec) * 1000);
+        const testRes = await execShell(testCmd, cwd, Math.max(60, testTimeoutSec) * 1000, 8000, repoCfg?.testEnv);
         details.testCommand = testCmd;
         details.testExitCode = testRes.exitCode;
         details.localVerifyPassed = testRes.exitCode === 0;

@@ -37,6 +37,13 @@ export function validateConfig(cfg: unknown): { ok: boolean; errors: string[] } 
   if (!isPlainObject(c.github) || !Array.isArray(c.github.repos)) {
     errors.push("github.repos must be an array");
   }
+  for (const repo of Array.isArray(c.github?.repos) ? c.github.repos : []) {
+    const env = repo.testEnv;
+    if (env === undefined) continue;
+    const nodeOk = env.nodeMajor === undefined || (Number.isInteger(env.nodeMajor) && env.nodeMajor > 0);
+    const unsetOk = env.unsetEnv === undefined || (Array.isArray(env.unsetEnv) && env.unsetEnv.every((n) => typeof n === "string"));
+    if (!nodeOk || !unsetOk) errors.push(`github.repos ${repo.repo}: testEnv takes nodeMajor (integer) and unsetEnv (names)`);
+  }
   const probe = c.github?.changeProbeSeconds;
   if (probe !== undefined && (!Number.isInteger(probe) || (probe !== 0 && probe < 15))) {
     errors.push("github.changeProbeSeconds must be 0 (off) or an integer >= 15");

@@ -24,12 +24,19 @@ export type GapSeverity = "high" | "medium" | "low";
 
 export type GapStatus = "open" | "mitigated" | "verified" | "deferred_to_v2";
 
+/** Environment differences a repo's verification needs. The test command itself never changes here. */
+export interface TestEnv {
+  nodeMajor?: number;
+  unsetEnv?: string[];
+}
+
 export interface RepoConfig {
   repo: string;
   localPath: string;
   testCommand: string;
   defaultBranch: string;
   testTimeoutSeconds?: number;
+  testEnv?: TestEnv;
 }
 
 export interface HealthTargetConfig {
