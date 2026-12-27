@@ -14,6 +14,8 @@ const MAX_FIX_ROUNDS = 2;
 const MAX_EXPERIMENTS = 2;
 const RECHECK_AFTER_MS = 24 * 3600_000;
 export const HOLD_POLL_MS = 5 * 60_000;
+/** Total time one PR inspection gets. Diagnosis checks share it, or a slow default branch would look healthy. */
+export const PR_INSPECT_LIMIT_MS = 15 * 60_000;
 const CONFIRMED_KEY = "failure_loop:confirmed_fixes";
 /** Never offered to an experiment: removing these breaks the shell itself instead of testing a cause. */
 const KEEP_ENV = new Set(["PATH", "HOME", "USER", "SHELL", "LANG", "PWD", "AUTOLOOP_SANDBOX", "AUTOLOOP_DB_PATH", "AUTOLOOP_STATE_DIR"]);

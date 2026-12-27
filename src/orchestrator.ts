@@ -12,6 +12,7 @@ import {
   failureSignature,
   fixPrBody,
   HOLD_POLL_MS,
+  PR_INSPECT_LIMIT_MS,
   recordVerificationFailure,
   recordVerificationPass,
   settleDiagnosis,
@@ -215,7 +216,7 @@ const KIND_HARD_TIMEOUT_MS: Readonly<Record<string, number>> = {
   slack_backlog: 300_000,
   goal_step: 600_000,
   pr_promote: 600_000,
-  pr_inspect: 900_000,
+  pr_inspect: PR_INSPECT_LIMIT_MS,
   pr_fix: 1_800_000,
   // One default-branch run plus two experiments, each with a fresh install.
   failure_diagnosis: 5_400_000,

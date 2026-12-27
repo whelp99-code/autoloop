@@ -9,8 +9,10 @@ import {
   confirmedExperiments,
   diagnoseFailure,
   parseProposals,
+  PR_INSPECT_LIMIT_MS,
   proposalPrompt,
   removableEnvNames,
+  type CheckResult,
   type DiagnosisResult,
 } from "./failure-loop.ts";
 import { appendRawRecord, buildKnowledgeContextSnippet, truncateExcerpt } from "./knowledge.ts";
@@ -18,7 +20,7 @@ import { dependencyInstallCommand, installedNodeMajors, pathWithRepoNode } from 
 import { buildWorkerSandboxEnv } from "./sandbox.ts";
 import { AutoloopStore } from "./store.ts";
 import { chunkPrDiff, detectPrHoldReason, evaluatePrAutoMergeEligibility, findRepoConfig, prFixRefusal, prFixStartHold } from "./tracks/github.ts";
-import type { AutoloopConfig, TestEnv, WorkItem } from "./types.ts";
+import type { AutoloopConfig, RepoConfig, TestEnv, WorkItem } from "./types.ts";
 
 interface CliArgs {
   itemId: string;
@@ -193,6 +195,22 @@ function decideDraftPromotion(
 
 const DIAGNOSIS_BUDGET_MS = 45 * 60_000;
 
+export async function runRepoCheck(repoCfg: RepoConfig, cwd: string, env: TestEnv, limitMs = PR_INSPECT_LIMIT_MS): Promise<CheckResult> {
+  // Native modules are built for one Node version, so each check installs from scratch.
+  const clean = await execShell("git clean -xfdq", cwd, 120_000);
+  if (clean.exitCode !== 0) throw new Error(`git clean failed: ${clean.stderr.slice(-200)}`);
+  const startedAt = Date.now();
+  const timeLeft = () => Math.max(1_000, limitMs - (Date.now() - startedAt));
+  const install = dependencyInstallCommand(cwd);
+  if (install) {
+    const inst = await execShell(install, cwd, Math.min(600_000, timeLeft()), 8000, env);
+    if (inst.exitCode !== 0) return { exitCode: inst.exitCode, output: `${inst.stdout}\n${inst.stderr}`, installFailed: true };
+  }
+  const testLimitMs = Math.max(60, repoCfg.testTimeoutSeconds ?? 900) * 1000;
+  const res = await execShell(repoCfg.testCommand, cwd, Math.min(testLimitMs, timeLeft()), 8000, env);
+  return { exitCode: res.exitCode, output: `${res.stdout}\n${res.stderr}` };
+}
+
 /** Repeat the repo's own check on a clean default-branch checkout, changing only the environment. */
 async function runFailureDiagnosis(
   config: AutoloopConfig,
@@ -224,18 +242,7 @@ async function runFailureDiagnosis(
     nodeMajors,
     confirmed: confirmedExperiments(store, signature),
     hasTime: () => Date.now() - startedAt < DIAGNOSIS_BUDGET_MS,
-    check: async (env) => {
-      // Native modules are built for one Node version, so each check installs from scratch.
-      const clean = await execShell("git clean -xfdq", cwd, 120_000);
-      if (clean.exitCode !== 0) throw new Error(`git clean failed: ${clean.stderr.slice(-200)}`);
-      const install = dependencyInstallCommand(cwd);
-      if (install) {
-        const inst = await execShell(install, cwd, 600_000, 8000, env);
-        if (inst.exitCode !== 0) return { exitCode: inst.exitCode, output: `${inst.stdout}\n${inst.stderr}`, installFailed: true };
-      }
-      const res = await execShell(repoCfg.testCommand, cwd, Math.max(60, repoCfg.testTimeoutSeconds ?? 900) * 1000, 8000, env);
-      return { exitCode: res.exitCode, output: `${res.stdout}\n${res.stderr}` };
-    },
+    check: (env) => runRepoCheck(repoCfg, cwd, env),
     propose: async (output) => {
       if (!config.hub.aiWorkerEnabled) return [];
       const envNames = removableEnvNames(buildWorkerSandboxEnv());
@@ -379,7 +386,10 @@ async function runWorker(): Promise<number> {
       const repo = item.repo ?? "";
       const prNum = typeof item.payload.prNumber === "number" ? item.payload.prNumber : null;
       const issueNum = typeof item.payload.issueNumber === "number" ? item.payload.issueNumber : null;
-      const testCmd = typeof item.payload.testCommand === "string" ? item.payload.testCommand : "";
+      const repoCfg = findRepoConfig(config, repo);
+      const savedTestCmd = typeof item.payload.testCommand === "string" ? item.payload.testCommand : "";
+      // An item can wait in the queue while its repo's settings are corrected, so the current command wins.
+      const testCmd = savedTestCmd && repoCfg ? repoCfg.testCommand : savedTestCmd;
       details.headSha = item.headSha;
       details.localVerifyPassed = null;
 
@@ -442,7 +452,6 @@ async function runWorker(): Promise<number> {
       }
       const checkoutMismatch = guardedLocalCheck && existsSync(join(cwd, ".git")) && checkoutHeadSha !== item.headSha;
 
-      const repoCfg = findRepoConfig(config, repo);
       const installCmd =
         !prFixRefused && !checkoutMismatch && testCmd && existsSync(join(cwd, ".git")) ? dependencyInstallCommand(cwd) : null;
       let installFailed = false;

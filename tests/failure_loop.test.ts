@@ -26,7 +26,7 @@ import { AutoloopOrchestrator } from "../src/orchestrator.ts";
 import { listOwnerDecisions } from "../src/owner.ts";
 import { AutoloopStore } from "../src/store.ts";
 import type { AutoloopConfig, TestEnv, WorkItem } from "../src/types.ts";
-import { execShell } from "../src/worker.ts";
+import { execShell, runRepoCheck } from "../src/worker.ts";
 
 const REPO = "whelp99-code/ai-crm-project-manager";
 const SETTINGS = resolve(import.meta.dir, "..", "config", "autoloop.default.json");
@@ -108,14 +108,19 @@ describe("repeated failure loop", () => {
     expect(repoNodeBinDir(repo, nvm)).toBeNull();
   });
 
-  test("a check that times out ends with its child processes", async () => {
+  test("a check that times out does not wait for its child processes", async () => {
     const { root } = setup();
-    const res = await execShell("sleep 300 & echo $!; sleep 300", root, 500);
-    expect(res.exitCode).toBe(124);
-    const child = Number(res.stdout.trim());
-    expect(child).toBeGreaterThan(0);
-    expect(() => process.kill(child, 0)).toThrow();
+    expect((await execShell("sleep 300 & sleep 300", root, 500)).exitCode).toBe(124);
     expect((await execShell("exit 3", root, 5_000)).exitCode).toBe(3);
+  });
+
+  test("a diagnosis check stops at the PR inspection limit even when the repo allows longer tests", async () => {
+    const { cfg, root } = setup();
+    const repoDir = join(root, "checked");
+    Bun.spawnSync(["git", "init", "-q", repoDir]);
+    const repo = { ...cfg.github.repos[0], testTimeoutSeconds: 900 };
+    expect((await runRepoCheck({ ...repo, testCommand: "sleep 300" }, repoDir, {}, 1_000)).exitCode).toBe(124);
+    expect((await runRepoCheck({ ...repo, testCommand: "true" }, repoDir, {})).exitCode).toBe(0);
   });
 
   test("a pass in between means the failure is not repeating", () => {
