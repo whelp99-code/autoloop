@@ -231,7 +231,7 @@ async function runFailureDiagnosis(
       const install = dependencyInstallCommand(cwd);
       if (install) {
         const inst = await execShell(install, cwd, 600_000, 8000, env);
-        if (inst.exitCode !== 0) return { exitCode: inst.exitCode, output: `${inst.stdout}\n${inst.stderr}` };
+        if (inst.exitCode !== 0) return { exitCode: inst.exitCode, output: `${inst.stdout}\n${inst.stderr}`, installFailed: true };
       }
       const res = await execShell(repoCfg.testCommand, cwd, Math.max(60, repoCfg.testTimeoutSeconds ?? 900) * 1000, 8000, env);
       return { exitCode: res.exitCode, output: `${res.stdout}\n${res.stderr}` };

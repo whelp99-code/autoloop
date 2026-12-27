@@ -48,6 +48,7 @@ export interface Experiment {
 export interface CheckResult {
   exitCode: number;
   output: string;
+  installFailed?: boolean;
 }
 
 export interface DiagnosisResult {
@@ -83,6 +84,15 @@ export function outputSignature(exitCode: number, output: string): string | null
   const pick = specific.size > 0 ? specific : generic;
   const top = [...pick].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))[0];
   return top?.[0] ?? `exit_${exitCode}`;
+}
+
+const checkSignature = (res: CheckResult): string | null => (res.installFailed ? "dependency_install" : outputSignature(res.exitCode, res.output));
+
+function mergeEnv(current: TestEnv, change: TestEnv): TestEnv {
+  const merged: TestEnv = { ...current, ...change };
+  const unsetEnv = [...new Set([...(current.unsetEnv ?? []), ...(change.unsetEnv ?? [])])];
+  if (unsetEnv.length > 0) merged.unsetEnv = unsetEnv;
+  return merged;
 }
 
 /** Main error of a failed PR verification, or null when the run failed before verifying anything. */
@@ -391,9 +401,13 @@ export async function diagnoseFailure(input: {
   hasTime: () => boolean;
 }): Promise<DiagnosisResult> {
   const base = await input.check(input.currentEnv);
-  const baseline = { exitCode: base.exitCode, signature: outputSignature(base.exitCode, base.output) };
+  const baseline = { exitCode: base.exitCode, signature: checkSignature(base) };
   if (base.exitCode === 0) {
     return { verdict: "pr_change", cause: "기본 브랜치는 같은 검사를 통과합니다.", baseline, experiments: [], fix: null };
+  }
+  if (baseline.signature !== input.signature) {
+    // Fixing this failure would say nothing about the repeated one.
+    return { verdict: "unknown", cause: `기본 브랜치는 다른 이유로 실패합니다 (${baseline.signature}).`, baseline, experiments: [], fix: null };
   }
 
   const experiments: DiagnosisResult["experiments"] = [];
@@ -408,16 +422,16 @@ export async function diagnoseFailure(input: {
       continue;
     }
     const next = queue.shift() as Experiment;
-    const env: TestEnv = { ...input.currentEnv, ...next.env };
+    const env = mergeEnv(input.currentEnv, next.env);
     const key = JSON.stringify(env);
     if (tried.has(key)) continue;
     tried.add(key);
     let res = await input.check(env);
     // A different error can be a one-off, so it gets one more run before it counts against this cause.
-    if (res.exitCode !== 0 && outputSignature(res.exitCode, res.output) !== baseline.signature && input.hasTime()) {
+    if (res.exitCode !== 0 && checkSignature(res) !== baseline.signature && input.hasTime()) {
       res = await input.check(env);
     }
-    experiments.push({ ...next, env, exitCode: res.exitCode, signature: outputSignature(res.exitCode, res.output) });
+    experiments.push({ ...next, env, exitCode: res.exitCode, signature: checkSignature(res) });
     if (res.exitCode === 0) return { verdict: "environment", cause: next.cause, baseline, experiments, fix: env };
   }
   const moved = experiments.find((e) => e.signature !== baseline.signature);

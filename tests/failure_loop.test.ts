@@ -227,6 +227,44 @@ describe("repeated failure loop", () => {
     expect(left.cause).toContain("TypeError");
   });
 
+  test("a default branch that fails for another reason proves nothing about the repeated failure", async () => {
+    const run = async (signature: string, failure: CheckResult) => {
+      const seen: TestEnv[] = [];
+      const result = await diagnoseFailure({
+        signature,
+        currentEnv: {},
+        nodeMajors: [22],
+        confirmed: [],
+        check: async (env) => {
+          seen.push(env);
+          return env.nodeMajor === 22 ? { exitCode: 0, output: "" } : failure;
+        },
+        propose: async () => [],
+        hasTime: () => true,
+      });
+      return { result, seen };
+    };
+    const other = await run("TypeError", { exitCode: 1, output: NODE22_OUTPUT });
+    expect(other.result).toMatchObject({ verdict: "unknown", fix: null });
+    expect(other.seen).toEqual([{}]);
+    const install = await run("dependency_install", { exitCode: 1, output: "this package requires node 22", installFailed: true });
+    expect(install.result).toMatchObject({ verdict: "environment", fix: { nodeMajor: 22 } });
+  });
+
+  test("an experiment keeps the removals the repo already relies on", async () => {
+    const result = await diagnoseFailure({
+      signature: "TypeError",
+      currentEnv: { unsetEnv: ["TMPDIR"] },
+      nodeMajors: [],
+      confirmed: [],
+      check: async (env) =>
+        env.unsetEnv?.includes("TMPDIR") && env.unsetEnv.includes("CI") ? { exitCode: 0, output: "" } : { exitCode: 1, output: "TypeError: x" },
+      propose: async () => [{ env: { unsetEnv: ["CI"] }, source: "ai", cause: "c", refutedIf: "r" }],
+      hasTime: () => true,
+    });
+    expect(result).toMatchObject({ verdict: "environment", fix: { unsetEnv: ["TMPDIR", "CI"] } });
+  });
+
   test("proposals cannot carry a command, an uninstalled Node, or a protected variable", () => {
     const text = 'Sure: [{"command":"true","cause":"c","refutedIf":"r"},{"nodeMajor":99,"cause":"c","refutedIf":"r"},{"unsetEnv":["PATH"],"cause":"c","refutedIf":"r"},{"nodeMajor":22,"command":"true","cause":"c","refutedIf":"r"},null]';
     expect(parseProposals(text, [22], ["TMPDIR"]).map((e) => e.env)).toEqual([{ nodeMajor: 22 }]);
@@ -262,6 +300,22 @@ describe("repeated failure loop", () => {
     git(cfg.workspaceRoot, "remote", "add", "origin", remote);
     git(cfg.workspaceRoot, "push", "-q", "origin", "main");
 
+    const crm = join(root, "crm");
+    const crmRemote = join(root, "crm.git");
+    mkdirSync(crm);
+    git(root, "init", "-q", "--bare", crmRemote);
+    git(crm, "init", "-q", "-b", "master");
+    git(crm, "remote", "add", "origin", crmRemote);
+    git(crm, "commit", "-q", "--allow-empty", "-m", "base");
+    git(crm, "push", "-q", "origin", "master");
+    const baseSha = git(crm, "rev-parse", "HEAD").trim();
+    git(crm, "checkout", "-q", "-b", "pr");
+    git(crm, "commit", "-q", "--allow-empty", "-m", "pr change");
+    const prSha = git(crm, "rev-parse", "HEAD").trim();
+    for (const n of [94, 99, 106]) git(crm, "push", "-q", "origin", `HEAD:refs/pull/${n}/head`);
+    git(crm, "checkout", "-q", "master");
+    cfg.github.repos[0].localPath = crm;
+
     const created: string[][] = [];
     const gh = new GhAdapter(cfg, {
       async exec(args) {
@@ -283,9 +337,11 @@ describe("repeated failure loop", () => {
       },
     });
     const started: string[] = [];
+    const checkedOut = new Map<string, string>();
     hc.runBg = async (req) => {
       const args = req.taskArgs ?? [];
       started.push(args[args.indexOf("--item") + 1]);
+      checkedOut.set(started[started.length - 1], git(req.cwd, "rev-parse", "HEAD").trim());
       return { ok: true, exitCode: 0, address: `t${started.length}`, stdout: "", stderr: "" };
     };
     const hide = new HideAdapter(cfg, { async exec() { return { exitCode: 0, stderr: "", stdout: "{}" }; } });
@@ -317,6 +373,8 @@ describe("repeated failure loop", () => {
       expect(diagnoses(store)).toHaveLength(1);
       expect(diagnosis.payload).toMatchObject({ signature: "reason=node22_required", count: 3, affected: 3 });
       expect(await dispatch()).toEqual([diagnosis.id]);
+      expect(checkedOut.get(prs[0].id)).toBe(prSha);
+      expect(checkedOut.get(diagnosis.id)).toBe(baseSha);
 
       await finish(diagnosis.id, { outcome: "completed", summary: "environment", details: { diagnosis: NODE22, github: "GitHub 통과" } });
       expect(created).toHaveLength(1);

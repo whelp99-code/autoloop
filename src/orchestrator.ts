@@ -372,10 +372,12 @@ export class AutoloopOrchestrator {
         return { cwd: worktreePath, worktreePath, branchName: item.branchName };
       }
 
-      const prNum = typeof item.payload.prNumber === "number" ? item.payload.prNumber : null;
+      // A diagnosis names a PR only to compare GitHub's checks; it must run on the default branch.
+      const onDefaultBranch = item.kind === "failure_diagnosis";
+      const prNum = !onDefaultBranch && typeof item.payload.prNumber === "number" ? item.payload.prNumber : null;
       const baseRef = repoCfg.defaultBranch || "main";
       let targetRev = "HEAD";
-      if (item.kind === "failure_diagnosis") await this.runGit(localRepo, ["fetch", "-q", "origin", baseRef]);
+      if (onDefaultBranch) await this.runGit(localRepo, ["fetch", "-q", "origin", baseRef]);
       const originBaseCheck = await this.runGit(localRepo, ["rev-parse", "--verify", `origin/${baseRef}`]);
       if (originBaseCheck.exitCode === 0) {
         targetRev = `origin/${baseRef}`;
