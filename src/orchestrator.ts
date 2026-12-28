@@ -1689,7 +1689,7 @@ export class AutoloopOrchestrator {
       );
     }
 
-    maybeWriteDailyDigest(this.deps.config, this.deps.store, startedAt);
+    await maybeWriteDailyDigest(this.deps.config, this.deps.store, startedAt);
     writeImprovementsFile(this.deps.store, this.deps.config.workspaceRoot);
 
     const finishedAt = Date.now();

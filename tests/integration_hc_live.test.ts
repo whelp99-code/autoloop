@@ -10,7 +10,8 @@ import { loadConfig } from "../src/config.ts";
 import { AutoloopOrchestrator } from "../src/orchestrator.ts";
 import { AutoloopStore } from "../src/store.ts";
 
-describe("Live herdr-core (hc) integration", () => {
+// Starts a real terminal in the shared hc core, so it runs only when asked for.
+describe.skipIf(process.env.AUTOLOOP_LIVE_HC !== "1")("Live herdr-core (hc) integration", () => {
   test("dispatches real backlog task through hc terminal and collects completion receipt", async () => {
     const tmpBase = `/home/jm/.bot-tmp/autoloop-hc-live-${crypto.randomUUID().slice(0, 8)}`;
     mkdirSync(join(tmpBase, "inbox"), { recursive: true, mode: 0o700 });
@@ -35,6 +36,8 @@ describe("Live herdr-core (hc) integration", () => {
     cfg.backlog.externalBacklogSnapshots = [];
     cfg.github.enabled = false;
     cfg.health.enabled = false;
+    cfg.hub.enabled = false;
+    cfg.hide.autoRequestAccess = false;
 
     const hc = new HcAdapter(cfg);
     const ping = await hc.ping();
@@ -83,10 +86,13 @@ describe("Live herdr-core (hc) integration", () => {
       expect(existsSync(doneItem.evidencePath!)).toBe(true);
       const md = readFileSync(doneItem.evidencePath!, "utf-8");
       expect(md).toContain("LIVE_HC_INTEGRATION_OK");
+      expect(existsSync(join(cfg.knowledge.rawDir, doneItem.id))).toBe(true);
+      expect(existsSync(join(import.meta.dir, "..", "state", "raw", doneItem.id))).toBe(false);
       expect(existsSync(join(cfg.backlog.folder.doneDir, `${firstTick.startedAt}-smoke.json`))).toBe(true);
     } finally {
+      const ownNames = store.listWorkItems({ limit: 100 }).map((item) => `al-${item.id.slice(-8)}-`);
       for (const term of await hc.listTerminals(true)) {
-        if (term.name?.startsWith("al-")) {
+        if (ownNames.some((name) => term.name?.startsWith(name))) {
           await hc.remove(term.address);
         }
       }

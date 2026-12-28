@@ -153,7 +153,7 @@ export function createAutoloopFetchHandler(ctx: AutoloopServerContext): (req: Re
     }
 
     if (req.method === "GET" && path === "/api/digest") {
-      const res = generateDailyDigest(ctx.config, ctx.store);
+      const res = await generateDailyDigest(ctx.config, ctx.store);
       const markdown = existsSync(res.reportPath) ? readFileSync(res.reportPath, "utf-8") : "";
       return Response.json({ ...res, markdown });
     }
@@ -170,7 +170,7 @@ export function createAutoloopFetchHandler(ctx: AutoloopServerContext): (req: Re
       return Response.json({
         aiCircuit,
         runStats,
-        diskTop: getStateDiskSummary(ctx.config.stateDir).slice(0, 6),
+        diskTop: (await getStateDiskSummary(ctx.config.stateDir)).slice(0, 6),
       });
     }
 

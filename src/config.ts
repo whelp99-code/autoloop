@@ -94,6 +94,8 @@ export function loadConfig(configPath?: string): AutoloopConfig {
   }
   if (process.env.AUTOLOOP_STATE_DIR) {
     config.stateDir = process.env.AUTOLOOP_STATE_DIR;
+    config.knowledge.rawDir = resolve(config.stateDir, "raw");
+    config.knowledge.reportsDir = resolve(config.stateDir, "reports");
   }
   if (process.env.AUTOLOOP_DRY_DISPATCH === "1") {
     config.agentBackend.dryDispatch = true;
