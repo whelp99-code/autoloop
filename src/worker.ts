@@ -26,6 +26,7 @@ interface CliArgs {
   itemId: string;
   runId: string;
   dbPath?: string;
+  stateDir?: string;
   receiptJson: string;
   receiptMd: string;
 }
@@ -47,6 +48,7 @@ function parseArgs(argv: string[]): CliArgs {
     itemId: get("--item"),
     runId: get("--run"),
     dbPath: opt("--db"),
+    stateDir: opt("--state-dir"),
     receiptJson: get("--receipt-json"),
     receiptMd: get("--receipt-md"),
   };
@@ -266,6 +268,8 @@ async function runFailureDiagnosis(
 
 async function runWorker(): Promise<number> {
   const args = parseArgs(process.argv.slice(2));
+  // hc does not hand its caller's environment to the terminal, so the state directory arrives as an argument.
+  if (args.stateDir) process.env.AUTOLOOP_STATE_DIR = args.stateDir;
   const config = loadConfig();
   if (args.dbPath) {
     config.dbPath = args.dbPath;

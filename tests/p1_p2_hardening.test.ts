@@ -202,6 +202,7 @@ describe("P1 & P2 hardening: gap normalization, outage resilience, worktree GC, 
 
   test("P2-2: collectUnifiedRuntimeSnapshot aggregates hc, hide, and ovis into one typed schema", async () => {
     const cfg = loadConfig();
+    cfg.hide.toolHomeDir = undefined;
     const hc = new HcAdapter(cfg, {
       async exec(args) {
         if (args[0] === "ls") {

@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { HcAdapter } from "../src/adapters/hc.ts";
 import { SystemdHealthAdapter } from "../src/adapters/systemd.ts";
 import { loadConfig } from "../src/config.ts";
@@ -8,7 +9,7 @@ import { runHealthSweep } from "../src/tracks/health.ts";
 
 describe("Track 3 Health Check & Bounded Auto-Recovery", () => {
   test("requires consecutive failures, respects sentinel suppression, and caps restarts in window", async () => {
-    const tmpDir = `/home/jm/.bot-tmp/autoloop-health-test-${crypto.randomUUID().slice(0, 8)}`;
+    const tmpDir = `${tmpdir()}/autoloop-health-test-${crypto.randomUUID().slice(0, 8)}`;
     mkdirSync(tmpDir, { recursive: true, mode: 0o700 });
     const sentinel = `${tmpDir}/recovery-hided.disabled`;
 

@@ -473,6 +473,10 @@ describe("Track 1 GitHub scanner & fail-closed PR auto-merge", () => {
       const cfg = loadConfig();
       cfg.workspaceRoot = tmpRoot;
       cfg.stateDir = join(tmpRoot, "state");
+      cfg.hide.toolHomeDir = join(tmpRoot, "hide-home");
+      cfg.hide.stateDir = join(tmpRoot, "hide-state");
+      mkdirSync(cfg.hide.stateDir);
+      writeFileSync(join(cfg.hide.stateDir, "core-state.json"), JSON.stringify({ workspace_registrations: [{ path: tmpRoot }] }));
       cfg.dbPath = ":memory:";
       cfg.knowledge = {
         rawDir: join(tmpRoot, "raw"),

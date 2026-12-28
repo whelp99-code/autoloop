@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SlackReadAdapter } from "../src/adapters/slack.ts";
 import { loadConfig } from "../src/config.ts";
@@ -9,7 +10,7 @@ import { parseBacklogFile, runBacklogScan } from "../src/tracks/backlog.ts";
 
 describe("Track 2 Designated Folder & Slack Backlog", () => {
   test("parses markdown frontmatter and atomically moves inbox files to in_progress", async () => {
-    const tmpBase = `/home/jm/.bot-tmp/autoloop-backlog-test-${crypto.randomUUID().slice(0, 8)}`;
+    const tmpBase = `${tmpdir()}/autoloop-backlog-test-${crypto.randomUUID().slice(0, 8)}`;
     mkdirSync(join(tmpBase, "inbox"), { recursive: true, mode: 0o700 });
 
     const cfg = loadConfig();
@@ -61,7 +62,7 @@ describe("Track 2 Designated Folder & Slack Backlog", () => {
   });
 
   test("reads stale actionable dinobot/dori rows while filtering non-mention and closed acks", () => {
-    const tmpBase = `/home/jm/.bot-tmp/autoloop-slackdb-test-${crypto.randomUUID().slice(0, 8)}`;
+    const tmpBase = `${tmpdir()}/autoloop-slackdb-test-${crypto.randomUUID().slice(0, 8)}`;
     mkdirSync(tmpBase, { recursive: true, mode: 0o700 });
     const nowMs = Date.now();
     const nowSec = Math.floor(nowMs / 1000);
