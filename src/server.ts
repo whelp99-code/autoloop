@@ -195,6 +195,8 @@ export function startAutoloopHttpServer(
     const server = Bun.serve({
       hostname,
       port,
+      // Sizing the state directory on a busy disk takes longer than the default 10 seconds.
+      idleTimeout: 120,
       fetch: createAutoloopFetchHandler(ctx),
     });
     return { server, url: `http://${hostname}:${server.port}` };
