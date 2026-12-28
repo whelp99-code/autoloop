@@ -38,12 +38,6 @@
     "herdrBin": "/home/jm/.local/bin/herdr",
     "botPanes": [
       {
-        "id": "gajaegun",
-        "paneId": "w12:p1",
-        "expectedCmd": "gajaegun",
-        "cwd": "/home/jm/.gajaegun/gajaeway/workspace"
-      },
-      {
         "id": "omonyang",
         "paneId": "w14:p4",
         "expectedCmd": "오모냥",
@@ -314,11 +308,9 @@
         "disableSentinel": "/home/jm/.omo/omonyang/recovery-omonyang.disabled"
       },
       {
-        "id": "ovis-gajaegun",
-        "kind": "ovis_pane",
-        "paneId": "w12:p1",
-        "expectedCmd": "gajaegun",
-        "cwd": "/home/jm/.gajaegun/gajaeway/workspace",
+        "id": "gajaegun",
+        "kind": "systemd_unit",
+        "unit": "gajaeway-gateway.service",
         "owner": "legacy-bot",
         "autoRestart": false,
         "disableSentinel": "/home/jm/.omo/omonyang/recovery-gajaeway.disabled"

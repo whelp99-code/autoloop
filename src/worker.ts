@@ -52,6 +52,16 @@ function parseArgs(argv: string[]): CliArgs {
   };
 }
 
+const FAILED_TEST_LINE = /^\s*(?:not ok \d+|FAIL\b|FAILED\b|\(fail\))/;
+
+/** Long output keeps only its end, which can drop the names of the tests that failed. */
+function tailWithFailures(output: string, maxChars: number, failed: boolean): string {
+  const tail = output.slice(-maxChars);
+  if (!failed || output.length <= maxChars) return tail;
+  const names = output.slice(0, -maxChars).split("\n").filter((line) => FAILED_TEST_LINE.test(line)).slice(0, 30).join("\n").slice(0, 3000);
+  return names ? `${names}\n[...]\n${tail}` : tail;
+}
+
 export async function execShell(
   command: string,
   cwd: string,
@@ -78,7 +88,7 @@ export async function execShell(
   const timedOut = (exitCode === 124 || exitCode === 137) && Date.now() - startedAt >= timeoutMs;
   return {
     exitCode: timedOut ? 124 : exitCode,
-    stdout: stdout.slice(-maxStdout),
+    stdout: tailWithFailures(stdout, maxStdout, exitCode !== 0),
     stderr: (timedOut ? `${stderr}\n[timeout after ${timeoutMs}ms]` : stderr).slice(-4000),
   };
 }

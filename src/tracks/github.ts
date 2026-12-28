@@ -398,7 +398,12 @@ export function evaluatePrAutoMergeEligibility(
   if (holdReason) return reject(holdReason);
 
   if (details.mergeable !== "MERGEABLE") return reject(`not_mergeable_${details.mergeable.toLowerCase()}`);
-  if (details.mergeStateStatus !== "CLEAN") return reject(`merge_state_${details.mergeStateStatus.toLowerCase()}`);
+  // GitHub reports UNSTABLE while checks are still running; the pending check below makes the item wait for them.
+  const onlyWaitingOnChecks =
+    details.mergeStateStatus === "UNSTABLE" && details.pendingChecks.length > 0 && details.failingChecks.length === 0;
+  if (details.mergeStateStatus !== "CLEAN" && !onlyWaitingOnChecks) {
+    return reject(`merge_state_${details.mergeStateStatus.toLowerCase()}`);
+  }
   if (details.reviewDecision === "CHANGES_REQUESTED" || details.reviewDecision === "REVIEW_REQUIRED") {
     return reject(`review_decision_${details.reviewDecision.toLowerCase()}`);
   }
