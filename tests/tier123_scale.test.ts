@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { GhAdapter } from "../src/adapters/gh.ts";
@@ -127,6 +127,9 @@ describe("Tier 1-3 production hardening: SLA watchdog, DB maintenance, HTTP cont
 
   test("Item 4 & 5: built-in HTTP server serves /healthz, /, /api/status, /api/owner, /api/metrics", async () => {
     const cfg = loadConfig();
+    cfg.stateDir = mkdtempSync(join(tmpdir(), "autoloop-http-"));
+    writeFileSync(join(cfg.stateDir, "small"), "x");
+    writeFileSync(join(cfg.stateDir, "big file"), "x".repeat(5000));
     const hc = new HcAdapter(cfg, {
       async exec() { return { exitCode: 0, stdout: "{}", stderr: "" }; },
       async rpcHello() { return { ok: true, version: "0.1.22" }; },
@@ -159,8 +162,13 @@ describe("Tier 1-3 production hardening: SLA watchdog, DB maintenance, HTTP cont
 
       const metrics = await handler(new Request("http://127.0.0.1:4190/api/metrics"));
       expect(metrics.status).toBe(200);
+      expect((await metrics.json() as { diskTop: Array<{ name: string; bytes: number }> }).diskTop).toMatchObject([
+        { name: "big file", bytes: 5000 },
+        { name: "small", bytes: 1 },
+      ]);
     } finally {
       store.close();
+      rmSync(cfg.stateDir, { recursive: true, force: true });
     }
   });
 

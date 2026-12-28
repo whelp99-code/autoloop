@@ -563,7 +563,7 @@ async function cmdGc(argv: string[]): Promise<number> {
       minAgeHoursRaw !== undefined ? Math.max(0, Number(minAgeHoursRaw) * 3600_000) : force ? 0 : 3600_000;
     const res = await pruneStaleWorktrees(ctx.config, ctx.store, { dryRun, force, minAgeMs });
     const retention = withRetention ? runStateRetention(ctx.config, { dryRun }) : null;
-    const disk = getStateDiskSummary(ctx.config.stateDir).slice(0, 8);
+    const disk = (await getStateDiskSummary(ctx.config.stateDir)).slice(0, 8);
     console.log(JSON.stringify({ dryRun, force, ...res, retention, disk }, null, 2));
     return res.errors.length === 0 ? 0 : 1;
   } finally {
@@ -606,10 +606,10 @@ async function cmdOwner(argv: string[]): Promise<number> {
   }
 }
 
-function cmdDigest(): number {
+async function cmdDigest(): Promise<number> {
   const ctx = buildContext();
   try {
-    const res = generateDailyDigest(ctx.config, ctx.store);
+    const res = await generateDailyDigest(ctx.config, ctx.store);
     console.log(JSON.stringify(res, null, 2));
     return 0;
   } finally {

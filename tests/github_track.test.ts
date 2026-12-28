@@ -420,6 +420,16 @@ describe("Track 1 GitHub scanner & fail-closed PR auto-merge", () => {
     expect(pendingRes.eligible).toBe(false);
     expect(pendingRes.pendingCi).toBe(true);
 
+    // GitHub says UNSTABLE both while checks run and after one failed; only the first is worth waiting for
+    const unstable = (overrides: Partial<PrMergeReadiness>) =>
+      evaluatePrAutoMergeEligibility(
+        makeReadiness({ mergeStateStatus: "UNSTABLE", ...overrides }),
+        { expectedHeadSha: clean69.headRefOid, hasLocalTestCommand: false, aiReviewVerdict: "PASS", aiReviewRequired: true },
+      );
+    expect(unstable({ pendingChecks: ["ci=IN_PROGRESS"] })).toMatchObject({ eligible: false, pendingCi: true });
+    expect(unstable({ pendingChecks: ["ci=IN_PROGRESS"], failingChecks: ["lint=FAILURE"] })).toMatchObject({ eligible: false, pendingCi: false });
+    expect(unstable({})).toMatchObject({ eligible: false, pendingCi: false, reason: "merge_state_unstable" });
+
     // Missing/failed local or AI verification fail-closed
     expect(
       evaluatePrAutoMergeEligibility(clean69, {
@@ -463,6 +473,10 @@ describe("Track 1 GitHub scanner & fail-closed PR auto-merge", () => {
       const cfg = loadConfig();
       cfg.workspaceRoot = tmpRoot;
       cfg.stateDir = join(tmpRoot, "state");
+      cfg.hide.toolHomeDir = join(tmpRoot, "hide-home");
+      cfg.hide.stateDir = join(tmpRoot, "hide-state");
+      mkdirSync(cfg.hide.stateDir);
+      writeFileSync(join(cfg.hide.stateDir, "core-state.json"), JSON.stringify({ workspace_registrations: [{ path: tmpRoot }] }));
       cfg.dbPath = ":memory:";
       cfg.knowledge = {
         rawDir: join(tmpRoot, "raw"),

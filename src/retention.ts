@@ -25,26 +25,6 @@ export interface StateDiskEntry {
   human: string;
 }
 
-function dirSizeBytes(path: string): number {
-  try {
-    const st = statSync(path);
-    if (!st.isDirectory()) return st.size;
-    const res = Bun.spawnSync(["du", "-sb", path], { stdout: "pipe", stderr: "ignore" });
-    if (res.exitCode === 0) {
-      const firstToken = new TextDecoder().decode(res.stdout).trim().split(/\s+/)[0];
-      const parsed = Number.parseInt(firstToken ?? "", 10);
-      if (Number.isFinite(parsed)) return parsed;
-    }
-    let total = 0;
-    for (const entry of readdirSync(path)) {
-      total += dirSizeBytes(join(path, entry));
-    }
-    return total;
-  } catch {
-    return 0;
-  }
-}
-
 export function formatBytes(bytes: number): string {
   if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GB`;
   if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
@@ -52,15 +32,19 @@ export function formatBytes(bytes: number): string {
   return `${bytes} B`;
 }
 
-export function getStateDiskSummary(stateDir: string): StateDiskEntry[] {
-  if (!existsSync(stateDir)) return [];
-  const entries: StateDiskEntry[] = [];
-  for (const name of readdirSync(stateDir)) {
-    const bytes = dirSizeBytes(join(stateDir, name));
-    entries.push({ name, bytes, human: formatBytes(bytes) });
-  }
-  entries.sort((a, b) => b.bytes - a.bytes);
-  return entries;
+/** Async because sizing several GB with a cold cache takes tens of seconds, which would freeze the whole daemon. */
+export async function getStateDiskSummary(stateDir: string): Promise<StateDiskEntry[]> {
+  const names = existsSync(stateDir) ? readdirSync(stateDir) : [];
+  if (names.length === 0) return [];
+  const proc = Bun.spawn(["du", "-sb", "--", ...names], { cwd: stateDir, stdout: "pipe", stderr: "ignore" });
+  const output = await new Response(proc.stdout).text();
+  return output
+    .split("\n")
+    .flatMap((line) => {
+      const [size, name] = line.split("\t");
+      return name ? [{ name, bytes: Number(size), human: formatBytes(Number(size)) }] : [];
+    })
+    .sort((a, b) => b.bytes - a.bytes);
 }
 
 /**

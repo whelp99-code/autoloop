@@ -17,11 +17,11 @@ export function formatKstDate(ms: number): string {
   return new Date(ms).toLocaleDateString("sv-SE", { timeZone: "Asia/Seoul" });
 }
 
-export function generateDailyDigest(
+export async function generateDailyDigest(
   config: AutoloopConfig,
   store: AutoloopStore,
   now = Date.now(),
-): DailyDigestResult {
+): Promise<DailyDigestResult> {
   const dateKst = formatKstDate(now);
   const sinceMs = now - 24 * 3600_000;
 
@@ -36,7 +36,7 @@ export function generateDailyDigest(
   const healthTargets = store.listHealthTargets().filter((h) => configuredIds.has(h.targetId));
   const unhealthy = healthTargets.filter((h) => h.lastStatus !== "healthy" && h.lastStatus !== "suppressed");
   const openGaps = store.listGaps().filter((g) => g.status === "open");
-  const diskSummary = getStateDiskSummary(config.stateDir).slice(0, 6);
+  const diskSummary = (await getStateDiskSummary(config.stateDir)).slice(0, 6);
 
   const lines: string[] = [
     `# Autoloop Daily Operations Digest (${dateKst} KST)`,
@@ -104,17 +104,17 @@ export function generateDailyDigest(
   };
 }
 
-export function maybeWriteDailyDigest(
+export async function maybeWriteDailyDigest(
   config: AutoloopConfig,
   store: AutoloopStore,
   now = Date.now(),
-): DailyDigestResult | null {
+): Promise<DailyDigestResult | null> {
   const dateKst = formatKstDate(now);
   const last = store.getCursor<{ dateKst: string }>("digest:last_kst_date");
   if (last?.dateKst === dateKst) {
     return null;
   }
-  const res = generateDailyDigest(config, store, now);
+  const res = await generateDailyDigest(config, store, now);
   store.setCursor("digest:last_kst_date", { dateKst, reportPath: res.reportPath }, now);
   return res;
 }

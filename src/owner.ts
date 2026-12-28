@@ -35,7 +35,7 @@ async function defaultGhExec(
 export function listOwnerDecisions(store: AutoloopStore): OwnerDecisionEntry[] {
   const blocked = store.listWorkItems({ track: "github", state: "blocked", limit: 100, orderBy: "recent" });
   return blocked
-    .filter((i) => i.kind === "owner_decision" || /owner decision/i.test(i.resultSummary ?? ""))
+    .filter((i) => i.kind === "owner_decision" || i.kind === "failure_decision" || /owner decision/i.test(i.resultSummary ?? ""))
     .map((i) => ({
       id: i.id,
       repo: i.repo,

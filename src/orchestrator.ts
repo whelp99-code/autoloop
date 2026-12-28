@@ -1499,6 +1499,8 @@ export class AutoloopOrchestrator {
           runId,
           "--db",
           this.deps.config.dbPath,
+          "--state-dir",
+          this.deps.config.stateDir,
           "--receipt-json",
           receiptJsonPath,
           "--receipt-md",
@@ -1506,10 +1508,6 @@ export class AutoloopOrchestrator {
         ],
         outliveParent: true,
         keep: true,
-        env: {
-          AUTOLOOP_DB_PATH: this.deps.config.dbPath,
-          AUTOLOOP_STATE_DIR: this.deps.config.stateDir,
-        },
       });
 
       if (!hcRes.ok) {
@@ -1689,7 +1687,7 @@ export class AutoloopOrchestrator {
       );
     }
 
-    maybeWriteDailyDigest(this.deps.config, this.deps.store, startedAt);
+    await maybeWriteDailyDigest(this.deps.config, this.deps.store, startedAt);
     writeImprovementsFile(this.deps.store, this.deps.config.workspaceRoot);
 
     const finishedAt = Date.now();

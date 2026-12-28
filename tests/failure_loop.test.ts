@@ -12,6 +12,7 @@ import {
   confirmedExperiments,
   diagnoseFailure,
   failureSignature,
+  outputSignature,
   parseProposals,
   recordVerificationFailure,
   recordVerificationPass,
@@ -108,6 +109,16 @@ describe("repeated failure loop", () => {
     expect(repoNodeBinDir(repo, nvm)).toBeNull();
   });
 
+  test("long failing output still names the test that failed", async () => {
+    const { root } = setup();
+    const res = await execShell("echo 'not ok 12 - keeps the project'; seq 1 20000; exit 1", root, 10_000);
+    expect(outputSignature(res.exitCode, res.stdout)).toBe("test keeps the project");
+    const passed = await execShell("echo 'not ok 12 - expected'; seq 1 20000", root, 10_000);
+    expect(passed.stdout).not.toContain("not ok");
+    const many = Array.from({ length: 40 }, (_, i) => ` FAIL  deploy.test.mjs > case ${i}`).join("\n");
+    expect(outputSignature(1, `${many}\n${NODE22_OUTPUT}`)).toBe("reason=node22_required");
+  });
+
   test("a check that times out does not wait for its child processes", async () => {
     const { root } = setup();
     expect((await execShell("sleep 300 & sleep 300", root, 500)).exitCode).toBe(124);
@@ -168,6 +179,7 @@ describe("repeated failure loop", () => {
     expect(diagnoses(store)).toHaveLength(2);
     expect(store.listAudits({ eventType: "failure_loop.refuted" })).toHaveLength(2);
     expect(listOwnerDecisions(store)[0].summary).toContain("자동 수정을 멈췄습니다");
+    expect(store.listWorkItems({ state: "blocked", limit: 10 }).map((i) => i.kind)).toEqual(["failure_decision"]);
     // Nobody changed anything: one retry a day later, then it waits again without a new diagnosis.
     expect(verificationHold(cfg, store, repo, pr, 100)).not.toBeNull();
     expect(verificationHold(cfg, store, repo, pr, 30 + DAY)).toBeNull();

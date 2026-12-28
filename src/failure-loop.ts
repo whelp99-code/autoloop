@@ -64,26 +64,29 @@ export interface DiagnosisResult {
 const ANSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
 const GENERIC_ERRORS = new Set(["AssertionError", "ERR_TEST_FAILURE"]);
 
-/** The most frequent specific error in test output. Generic ones count only when nothing else is there. */
+/** The most frequent error in test output: a stated reason first, then a named test or error, then generic ones. */
 export function outputSignature(exitCode: number, output: string): string | null {
   if (exitCode === 0) return null;
   if (exitCode === 124) return "timeout";
+  const reasons = new Map<string, number>();
   const specific = new Map<string, number>();
   const generic = new Map<string, number>();
   const add = (map: Map<string, number>, token: string) => map.set(token, (map.get(token) ?? 0) + 1);
   for (const raw of output.replace(ANSI_RE, "").split("\n")) {
     const line = raw.trim();
-    for (const m of line.matchAll(/\breason=([\w.-]+)/g)) add(specific, `reason=${m[1]}`);
+    for (const m of line.matchAll(/\breason=([\w.-]+)/g)) add(reasons, `reason=${m[1]}`);
     const file = /^(?:FAIL|FAILED|ERROR)\s+(\S+)/.exec(line);
     if (file) add(specific, `file ${file[1].split("::")[0]}`);
     const tap = /^not ok \d+ - (.+)$/.exec(line);
     if (tap) add(specific, `test ${tap[1].slice(0, 100)}`);
+    const bun = /^\(fail\) (.+?)(?: \[[\d.]+ms\])?$/.exec(line);
+    if (bun) add(specific, `test ${bun[1].slice(0, 100)}`);
     const plain = /^Error: (.+)$/.exec(line);
     if (plain) add(specific, `Error: ${plain[1].replace(/\d+/g, "N").slice(0, 100)}`);
     const err = /\b([A-Z][A-Za-z]*(?:Error|Exception)|error TS\d+|ERR_[A-Z_]+)\b/.exec(line);
     if (err) add(GENERIC_ERRORS.has(err[1]) ? generic : specific, err[1]);
   }
-  const pick = specific.size > 0 ? specific : generic;
+  const pick = [reasons, specific].find((map) => map.size > 0) ?? generic;
   const top = [...pick].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))[0];
   return top?.[0] ?? `exit_${exitCode}`;
 }
@@ -170,7 +173,8 @@ function pause(config: AutoloopConfig, store: AutoloopStore, repoCfg: RepoConfig
       {
         dedupeKey: `failure_owner:${repoCfg.repo}:${c.signature}:${now}`,
         track: "github",
-        kind: "owner_decision",
+        // Not `owner_decision`: the owner dashboard approves those by labelling an issue or PR, and this has neither.
+        kind: "failure_decision",
         source: "failure_loop",
         repo: repoCfg.repo,
         title: `[대표 결정] ${repoCfg.repo} 반복 실패: ${c.signature}`,

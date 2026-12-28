@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { HideAdapter } from "../src/adapters/hide.ts";
 import { buildAiCliArgs, isOmoBinary, stripOmoBalanceBanner } from "../src/ai.ts";
@@ -16,7 +17,7 @@ import { extractPlannedStepsFromText, submitNaturalGoal, synthesizeCompletedGoal
 
 describe("Goal decomposition, DAG scheduling, RAW archive & Knowledge distillation", () => {
   test("decomposes goal into dependent steps, preserves RAW, distills knowledge, and synthesizes report", async () => {
-    const tmpBase = `/home/jm/.bot-tmp/autoloop-goal-test-${crypto.randomUUID().slice(0, 8)}`;
+    const tmpBase = `${tmpdir()}/autoloop-goal-test-${crypto.randomUUID().slice(0, 8)}`;
     mkdirSync(tmpBase, { recursive: true, mode: 0o700 });
 
     const cfg = loadConfig();
@@ -165,7 +166,7 @@ describe("Goal decomposition, DAG scheduling, RAW archive & Knowledge distillati
   });
 
   test("synthesizeCompletedGoals preserves >3200-char verify synthesis output and cleanly bounds earlier steps", async () => {
-    const tmpBase = `/home/jm/.bot-tmp/autoloop-synth-test-${crypto.randomUUID().slice(0, 8)}`;
+    const tmpBase = `${tmpdir()}/autoloop-synth-test-${crypto.randomUUID().slice(0, 8)}`;
     mkdirSync(join(tmpBase, "receipts"), { recursive: true, mode: 0o700 });
 
     const cfg = loadConfig();
@@ -226,7 +227,7 @@ describe("Goal decomposition, DAG scheduling, RAW archive & Knowledge distillati
   });
 
   test("records inline hub turns into RAW & Knowledge, marks implement preferHide, and syncs templates", async () => {
-    const tmpBase = `/home/jm/.bot-tmp/autoloop-inline-test-${crypto.randomUUID().slice(0, 8)}`;
+    const tmpBase = `${tmpdir()}/autoloop-inline-test-${crypto.randomUUID().slice(0, 8)}`;
     const destTplDir = join(tmpBase, "hc-templates");
     mkdirSync(tmpBase, { recursive: true, mode: 0o700 });
 
@@ -283,14 +284,15 @@ describe("Goal decomposition, DAG scheduling, RAW archive & Knowledge distillati
       expect(goal.steps[0].payload.preferHide).toBe(false);
       expect(goal.steps[1].payload.preferHide).toBe(true);
 
-      const synced = syncTemplatesToHerdrCore(cfg.workspaceRoot, destTplDir);
+      const repoRoot = join(import.meta.dir, "..");
+      const synced = syncTemplatesToHerdrCore(repoRoot, destTplDir);
       expect(synced).toContain("autoloop-hub.md");
       expect(existsSync(join(destTplDir, "autoloop-hub.md"))).toBe(true);
 
       // Verify `ask --help` prints usage cleanly without enqueueing a goal, and `cancel` cancels active goals
       const env = { ...process.env, AUTOLOOP_DB_PATH: cfg.dbPath, AUTOLOOP_STATE_DIR: cfg.stateDir };
-      const helpProc = Bun.spawnSync(["bun", "run", join(cfg.workspaceRoot, "src", "index.ts"), "ask", "--help"], {
-        cwd: cfg.workspaceRoot,
+      const helpProc = Bun.spawnSync([process.execPath, "run", join(repoRoot, "src", "index.ts"), "ask", "--help"], {
+        cwd: repoRoot,
         env,
         stdout: "pipe",
         stderr: "pipe",
@@ -300,8 +302,8 @@ describe("Goal decomposition, DAG scheduling, RAW archive & Knowledge distillati
       expect(store.listWorkItems({ track: "goal" }).filter((it) => it.title.includes("--help")).length).toBe(0);
 
       const cancelProc = Bun.spawnSync(
-        ["bun", "run", join(cfg.workspaceRoot, "src", "index.ts"), "cancel", goal.parent.id, "--reason", "test cancel"],
-        { cwd: cfg.workspaceRoot, env, stdout: "pipe", stderr: "pipe" },
+        [process.execPath, "run", join(repoRoot, "src", "index.ts"), "cancel", goal.parent.id, "--reason", "test cancel"],
+        { cwd: repoRoot, env, stdout: "pipe", stderr: "pipe" },
       );
       expect(cancelProc.exitCode).toBe(0);
       expect(store.getWorkItem(goal.parent.id)?.state).toBe("cancelled");

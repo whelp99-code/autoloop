@@ -26,6 +26,7 @@ interface CliArgs {
   itemId: string;
   runId: string;
   dbPath?: string;
+  stateDir?: string;
   receiptJson: string;
   receiptMd: string;
 }
@@ -47,9 +48,20 @@ function parseArgs(argv: string[]): CliArgs {
     itemId: get("--item"),
     runId: get("--run"),
     dbPath: opt("--db"),
+    stateDir: opt("--state-dir"),
     receiptJson: get("--receipt-json"),
     receiptMd: get("--receipt-md"),
   };
+}
+
+const FAILED_TEST_LINE = /^\s*(?:not ok \d+|FAIL\b|FAILED\b|\(fail\))/;
+
+/** Long output keeps only its end, which can drop the names of the tests that failed. */
+function tailWithFailures(output: string, maxChars: number, failed: boolean): string {
+  const tail = output.slice(-maxChars);
+  if (!failed || output.length <= maxChars) return tail;
+  const names = output.slice(0, -maxChars).split("\n").filter((line) => FAILED_TEST_LINE.test(line)).slice(0, 30).join("\n").slice(0, 3000);
+  return names ? `${names}\n[...]\n${tail}` : tail;
 }
 
 export async function execShell(
@@ -78,7 +90,7 @@ export async function execShell(
   const timedOut = (exitCode === 124 || exitCode === 137) && Date.now() - startedAt >= timeoutMs;
   return {
     exitCode: timedOut ? 124 : exitCode,
-    stdout: stdout.slice(-maxStdout),
+    stdout: tailWithFailures(stdout, maxStdout, exitCode !== 0),
     stderr: (timedOut ? `${stderr}\n[timeout after ${timeoutMs}ms]` : stderr).slice(-4000),
   };
 }
@@ -256,6 +268,8 @@ async function runFailureDiagnosis(
 
 async function runWorker(): Promise<number> {
   const args = parseArgs(process.argv.slice(2));
+  // hc does not hand its caller's environment to the terminal, so the state directory arrives as an argument.
+  if (args.stateDir) process.env.AUTOLOOP_STATE_DIR = args.stateDir;
   const config = loadConfig();
   if (args.dbPath) {
     config.dbPath = args.dbPath;

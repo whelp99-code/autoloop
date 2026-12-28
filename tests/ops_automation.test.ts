@@ -164,7 +164,7 @@ describe("Operations improvements & new automations", () => {
     }
   });
 
-  test("generateDailyDigest and maybeWriteDailyDigest produce once-per-KST-day markdown reports", () => {
+  test("generateDailyDigest and maybeWriteDailyDigest produce once-per-KST-day markdown reports", async () => {
     const tmpRoot = mkdtempSync(join(tmpdir(), "autoloop-digest-"));
     try {
       const cfg = loadConfig();
@@ -173,18 +173,18 @@ describe("Operations improvements & new automations", () => {
       const store = new AutoloopStore(":memory:");
       try {
         const now = Date.UTC(2026, 11, 13, 6, 0, 0); // 2026-12-13 15:00 KST
-        const first = maybeWriteDailyDigest(cfg, store, now);
+        const first = await maybeWriteDailyDigest(cfg, store, now);
         expect(first).not.toBeNull();
         expect(first?.dateKst).toBe("2026-12-13");
         expect(existsSync(first!.reportPath)).toBe(true);
         expect(readFileSync(first!.reportPath, "utf-8")).toContain("# Autoloop Daily Operations Digest");
 
         // Second call same KST day -> skipped
-        const second = maybeWriteDailyDigest(cfg, store, now + 60_000);
+        const second = await maybeWriteDailyDigest(cfg, store, now + 60_000);
         expect(second).toBeNull();
 
         // Explicit generate always writes
-        const explicit = generateDailyDigest(cfg, store, now + 60_000);
+        const explicit = await generateDailyDigest(cfg, store, now + 60_000);
         expect(explicit.reportPath).toBe(first!.reportPath);
       } finally {
         store.close();
