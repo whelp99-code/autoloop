@@ -1196,7 +1196,7 @@ describe("Track 1 GitHub scanner & fail-closed PR auto-merge", () => {
         expect(recDone.completed).toBe(1);
         const doneItem = store.getWorkItem(item.id)!;
         expect(doneItem.state).toBe("completed");
-        expect(doneItem.resultSummary).toContain("merged cleanly via Hide mission");
+        expect(doneItem.resultSummary).toContain("merged outside autoloop's gate");
 
         // 5. Path B headless fallback: waitingCause="blocked" at idle prompt + AUTOLOOP_VERIFY: PASS + pushed newSha -> enqueues pr_inspect
         prState = "OPEN";

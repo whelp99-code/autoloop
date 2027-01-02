@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
-import type { GhAdapter } from "./adapters/gh.ts";
+import type { GhAdapter, PrMergeReadiness } from "./adapters/gh.ts";
 import type { HcAdapter } from "./adapters/hc.ts";
 import type { HerdrBridgeAdapter } from "./adapters/herdr.ts";
 import type { HideAdapter } from "./adapters/hide.ts";
@@ -36,6 +36,7 @@ import { pruneStaleWorktrees } from "./worktree-gc.ts";
 import type { AutoloopStore } from "./store.ts";
 import { runBacklogScan } from "./tracks/backlog.ts";
 import {
+  AFTER_FIX_REVIEW,
   evaluatePrAutoMergeEligibility,
   explicitPrNumbers,
   findRepoConfig,
@@ -44,8 +45,11 @@ import {
   isDeferredIssue,
   isNonActionableIssueLabel,
   issueBranchName,
+  OWNER_APPROVED_LABEL,
   ownerBoundaryCategory,
   prFixStartHold,
+  prInspectKey,
+  prRejudgeKey,
   probeGitHubChanges,
   runGitHubScan,
 } from "./tracks/github.ts";
@@ -98,7 +102,6 @@ function buildHideConductorBrief(
       : "(none)";
 
   const ciBlock = ciLogs.length > 0 ? ciLogs.join("\n\n").slice(0, 3500) : "(no CI failure log captured)";
-  const missionScope = config.github.autoPush && config.github.autoMerge ? "merge" : "pr";
   const conductorKind = config.github.hideConductorKind ?? "codex";
   const checkerAgent = conductorKind === "codex" ? "claude" : "codex";
   const pushRule = config.github.autoPush
@@ -125,7 +128,7 @@ function buildHideConductorBrief(
     "",
     "## Step-by-step Conductor Workflow (`hide mission` with Headless Fallback)",
     "1. Run `gh auth status` to verify GitHub permissions (never proceed with GitHub writes if auth fails).",
-    `2. Attempt native Hide Mission first: \`hide mission create --title "PR #${prNum} 수정·검증 (${repoShort})" --scope ${missionScope} --cap 4\``,
+    `2. Attempt native Hide Mission first: \`hide mission create --title "PR #${prNum} 수정·검증 (${repoShort})" --scope pr --cap 4\``,
     `   - **PATH A (UI Renderer Connected — \`hide mission create\` succeeds)**:`,
     `     a) Write plan JSON (destination="${baseRefName}", strength="normal", 1 change node \`fix-pr-${prNum}\` with delivery="pr", cross-model checks \`review\` & \`verify\` by \`${checkerAgent}\`, clear criteria & steps) and run \`hide mission plan --file ...\` then \`hide mission start\`.`,
     `     b) Start Worker inside isolated PR worktree via \`hide agent spawn --parent here --intent <mission-id>:fix-pr-${prNum} --name w-pr${prNum} --kind codex --repo ${repoCfg?.localPath ?? "."} --branch ${headRefName} --path ${join(config.stateDir, "worktrees", `hide-pr-${prNum}-${item.id.slice(-4)}`)} --brief-file ...\`, and attach existing PR: \`hide mission node fix-pr-${prNum} --agent-id <worker-id> --pr ${prNum} --branch ${headRefName}\`.`,
@@ -144,11 +147,10 @@ function buildHideConductorBrief(
     `- If the PR has the \`owner-approved\` label, the latest PR comment starting with \`[대표 승인 범위]\` is the owner's binding scope (read it with \`gh pr view ${prNum} -R ${repo} --comments\`). Stay inside it; anything it excludes stays disabled/fail-closed in code.`,
     "- NEVER force-push, rebase shared PR history, push to base branch, or use `gh pr merge --admin`.",
     "- NEVER remove or override explicit hold directives (`Draft:`, `WIP:`, `[시험]`, `병합 금지`, `## HOLD`, `Do not ready, merge, deploy`). If a hold exists, leave the PR unmerged and close with `AUTOLOOP_VERIFY: BLOCK - explicit hold`.",
+    "- A PR comment that rejects the head (`REJECT <sha>`, `반려`, `이 커밋은 병합하지 마세요`) stops only the merge. Fixing the named defects and pushing a new commit is allowed.",
     "- Merge authority: for autoloop-registered repos the owner approved autoloop's fail-closed gate as the merge path (2026-12-06, reaffirmed 2026-12-11). A Cursor ACCEPT is NOT required; do not block for its absence.",
     "- When the trigger is an AI review block, treat its sentence as a defect report: fix exactly the defects it names on the PR branch, verify, push, and emit `AUTOLOOP_VERIFY: PASS` so autoloop re-reviews the complete diff. Block only if the named defect is wrong or cannot be fixed without an owner decision.",
-    config.github.autoMerge
-      ? `- Merge rule: In Path A (\`scope='merge'\`), merge ONLY when PR is OPEN/non-Draft/CLEAN, 0 unresolved threads, 0 failing/pending checks, Codex unresolved=false, cross-review PASS, and NO hold exists using \`gh pr merge ${prNum} -R ${repo} --squash --match-head-commit <newSha>\`. In Path B (after pushing a new commit while GitHub CI is pending/re-running), do NOT bypass CI — emit \`AUTOLOOP_VERIFY: PASS\` so autoloop awaits CI completion and performs final verification + squash merge.`
-      : `- Do NOT run \`gh pr merge\` because autoMerge is disabled; leave PR ready and verified.`,
+    "- NEVER merge the PR yourself, in Path A or Path B, and never let the mission or its workers merge it (`gh pr merge`, GitHub API, Hide or web UI). Leave it open and emit `AUTOLOOP_VERIFY: PASS`: autoloop re-reads the head, comments, holds, reviews and checks after you finish, and only its gate merges.",
     `- Final output line MUST be either \`AUTOLOOP_VERIFY: PASS - <summary>\` or \`AUTOLOOP_VERIFY: BLOCK - <reason>\`.`,
   ].join("\n");
 }
@@ -266,8 +268,12 @@ export class AutoloopOrchestrator {
     if (!reason) return false;
     this.deps.store.finishWorkItem(item.id, "blocked", { summary: `${HELD_PREFIX}pr_fix refused before Hide/HC: ${reason}` }, now);
     this.deps.store.audit("pr.fix_refused", item.id, { repo: item.repo, prNumber: prNum, reason }, now);
-    if (readiness.ok && reason === INTEGRATION_SESSION_OWNER_HOLD) {
-      const head = readiness.headRefOid || item.headSha || "unknown";
+    const head = readiness.headRefOid || item.headSha || "unknown";
+    if (
+      readiness.ok &&
+      reason === INTEGRATION_SESSION_OWNER_HOLD &&
+      !this.deps.store.findActivePrInspect(item.repo, `pr#${prNum}`, head)
+    ) {
       this.deps.store.enqueueWorkItem(
         {
           dedupeKey: `gh:pr_inspect:${item.repo}#${prNum}:${head.slice(0, 12)}:integration-session`,
@@ -590,13 +596,17 @@ export class AutoloopOrchestrator {
       if (localMatch === "PASS") localVerifyPassed = true;
       else if (localMatch === "FAIL") localVerifyPassed = false;
     }
+    // A fixer's PASS on its own work is not a review. It only asks for one.
+    const fixerPassed = run.backend === "hide" && item.kind === "pr_fix" && aiReviewVerdict === "PASS";
+    if (fixerPassed) aiReviewVerdict = null;
 
     const repoCfg = findRepoConfig(this.deps.config, item.repo);
     const hasLocalTestCommand = Boolean(
       (typeof item.payload.testCommand === "string" && item.payload.testCommand.trim()) ||
         repoCfg?.testCommand,
     );
-    const aiReviewRequired = this.deps.config.hub.aiWorkerEnabled || run.backend === "hide";
+    const aiReviewRequired =
+      this.deps.config.hub.aiWorkerEnabled || run.backend === "hide" || item.dedupeKey.includes(AFTER_FIX_REVIEW);
 
     const readiness = await this.deps.gh.inspectPrMergeReadiness(item.repo, prNum);
     const decision = evaluatePrAutoMergeEligibility(readiness, {
@@ -610,7 +620,7 @@ export class AutoloopOrchestrator {
     if (!decision.eligible) {
       if (decision.reason === "already_merged_remotely") {
         this.deps.store.audit(
-          "pr.auto_merged_by_hide_mission",
+          "pr.merged_outside_gate",
           item.id,
           {
             repo: item.repo,
@@ -624,41 +634,14 @@ export class AutoloopOrchestrator {
         return {
           action: "merged",
           outcome: "completed",
-          summary: `Verified ${item.repo} #${prNum} merged cleanly via Hide mission -> ${readiness.baseRefName} (@ ${readiness.headRefOid.slice(0, 8)})`,
+          summary: `${item.repo} #${prNum} was already merged outside autoloop's gate -> ${readiness.baseRefName} (@ ${readiness.headRefOid.slice(0, 8)})`,
         };
       }
       if (decision.reason === "head_sha_mismatch" && item.kind === "pr_fix" && readiness.state === "OPEN") {
-        const localAvailable = Boolean(repoCfg?.localPath && existsSync(repoCfg.localPath));
-        this.deps.store.enqueueWorkItem(
-          {
-            dedupeKey: `gh:pr_inspect:${item.repo}#${prNum}:${readiness.headRefOid.slice(0, 12)}`,
-            track: "github",
-            kind: "pr_inspect",
-            source: "github",
-            repo: item.repo,
-            targetRef: `pr#${prNum}`,
-            headSha: readiness.headRefOid,
-            title: `[PR Inspect] ${item.repo} #${prNum}: ${readiness.title.slice(0, 80)}`,
-            description: [
-              `PR: ${readiness.url}`,
-              `Branch: ${readiness.headRefName} -> ${readiness.baseRefName} (head ${readiness.headRefOid.slice(0, 10)})`,
-              repoCfg?.testCommand ? `Configured Test Cmd: ${repoCfg.testCommand}` : "",
-              "Independent post-fix inspection: inspect diff, checks, and holds on newly pushed commit; emit AUTOLOOP_VERIFY: PASS or BLOCK.",
-            ]
-              .filter(Boolean)
-              .join("\n"),
-            payload: {
-              url: readiness.url,
-              prNumber: prNum,
-              headRefName: readiness.headRefName,
-              baseRefName: readiness.baseRefName,
-              headRefOid: readiness.headRefOid,
-              localPath: localAvailable ? repoCfg?.localPath : null,
-              testCommand: repoCfg?.testCommand ?? "",
-              preferHide: false,
-            },
-            priority: 65,
-          },
+        this.enqueuePostFixInspect(
+          item.repo,
+          readiness,
+          `gh:pr_inspect:${item.repo}#${prNum}:${readiness.headRefOid.slice(0, 12)}`,
           now,
         );
         this.deps.store.audit(
@@ -672,6 +655,33 @@ export class AutoloopOrchestrator {
           outcome: "completed",
           summary: `Hide fix pushed commit ${readiness.headRefOid.slice(0, 8)}; scheduled independent pr_inspect gate`,
         };
+      }
+      const onlyReviewMissing =
+        fixerPassed &&
+        evaluatePrAutoMergeEligibility(readiness, {
+          expectedHeadSha,
+          hasLocalTestCommand: false,
+          localVerifyPassed: localVerifyPassed !== false,
+          deferIndependentReview: true,
+        }).eligible;
+      if (onlyReviewMissing) {
+        const approved = (readiness.labels ?? []).some((label) => label.toLowerCase() === OWNER_APPROVED_LABEL);
+        const inspectKey = `${prInspectKey(item.repo, readiness, { mergeStateStatus: readiness.mergeStateStatus, approved })}${AFTER_FIX_REVIEW}`;
+        if (this.enqueuePostFixInspect(item.repo, readiness, inspectKey, now)) {
+          // Tell the scan that this head's finding is answered and its review is queued, or it would start another of each.
+          const rejudgeKey = prRejudgeKey(item.repo, readiness);
+          this.deps.store.setCursor(
+            rejudgeKey,
+            { ...this.deps.store.getCursor<Record<string, unknown>>(rejudgeKey), done: true, at: now, inspectKey },
+            now,
+          );
+          this.deps.store.setCursor(`gh:ai_block:${item.repo}#${prNum}`, {}, now);
+          return {
+            action: "held",
+            outcome: "completed",
+            summary: `Hide fix made no new commit; scheduled independent review of ${readiness.headRefOid.slice(0, 8)}`,
+          };
+        }
       }
       // The reviewer itself failed: no finding to fix and no pass, so this run counts as failed and is retried after the cooldown.
       const reviewerFailed =
@@ -756,6 +766,46 @@ export class AutoloopOrchestrator {
       outcome: "completed",
       summary: `Auto-merged ${item.repo} #${prNum} -> ${readiness.baseRefName} (${decision.mergeMethod} @ ${readiness.headRefOid.slice(0, 8)})${reasonSuffix}`,
     };
+  }
+
+  /** Queue an inspection by a worker that did not write the fix. False means this head has an active one or the key was used. */
+  private enqueuePostFixInspect(repo: string, readiness: PrMergeReadiness, dedupeKey: string, now: number): boolean {
+    // The scan may have seen the pushed commit first and queued its inspection already.
+    if (this.deps.store.findActivePrInspect(repo, `pr#${readiness.number}`, readiness.headRefOid)) return false;
+    const repoCfg = findRepoConfig(this.deps.config, repo);
+    const localAvailable = Boolean(repoCfg?.localPath && existsSync(repoCfg.localPath));
+    return this.deps.store.enqueueWorkItem(
+      {
+        dedupeKey,
+        track: "github",
+        kind: "pr_inspect",
+        source: "github",
+        repo,
+        targetRef: `pr#${readiness.number}`,
+        headSha: readiness.headRefOid,
+        title: `[PR Inspect] ${repo} #${readiness.number}: ${readiness.title.slice(0, 80)}`,
+        description: [
+          `PR: ${readiness.url}`,
+          `Branch: ${readiness.headRefName} -> ${readiness.baseRefName} (head ${readiness.headRefOid.slice(0, 10)})`,
+          repoCfg?.testCommand ? `Configured Test Cmd: ${repoCfg.testCommand}` : "",
+          "Independent post-fix inspection: inspect diff, checks, and holds on this head; emit AUTOLOOP_VERIFY: PASS or BLOCK.",
+        ]
+          .filter(Boolean)
+          .join("\n"),
+        payload: {
+          url: readiness.url,
+          prNumber: readiness.number,
+          headRefName: readiness.headRefName,
+          baseRefName: readiness.baseRefName,
+          headRefOid: readiness.headRefOid,
+          localPath: localAvailable ? repoCfg?.localPath : null,
+          testCommand: repoCfg?.testCommand ?? "",
+          preferHide: false,
+        },
+        priority: 65,
+      },
+      now,
+    ).created;
   }
 
   private readReceiptDetails(receiptJsonPath: string | null): Record<string, unknown> {

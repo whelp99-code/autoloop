@@ -483,6 +483,19 @@ export class AutoloopStore {
     );
   }
 
+  /** The PR inspection of this head that has not finished yet, whichever path queued it and under whichever key. */
+  findActivePrInspect(repo: string, targetRef: string, headSha: string): WorkItem | null {
+    const row = this.db
+      .query(
+        `SELECT * FROM work_items
+         WHERE kind = 'pr_inspect' AND repo = ? AND target_ref = ? AND head_sha = ?
+           AND state IN ('queued', 'leased', 'running', 'verifying')
+         LIMIT 1`,
+      )
+      .get(repo, targetRef, headSha) as Record<string, unknown> | null;
+    return row ? this.mapWorkItem(row) : null;
+  }
+
   /** Count dispatched/completed items for a specific repo + targetRef since `sinceMs` (for per-PR fix caps). */
   countWorkItemsByTargetSince(repo: string, targetRef: string, kind: string, sinceMs: number): number {
     const row = this.db
