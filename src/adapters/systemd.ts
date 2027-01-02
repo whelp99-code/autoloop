@@ -49,7 +49,8 @@ async function defaultSystemdExec(
 
 async function defaultCheckHttp(url: string): Promise<{ ok: boolean; status: number | null; detail: string }> {
   try {
-    const res = await fetch(url, { signal: AbortSignal.timeout(4000) });
+    // Second Brain's /ready waits up to 3 s for a refresh lock and then needs about 1.6 s to answer.
+    const res = await fetch(url, { signal: AbortSignal.timeout(6000) });
     return {
       ok: res.status >= 200 && res.status < 400,
       status: res.status,

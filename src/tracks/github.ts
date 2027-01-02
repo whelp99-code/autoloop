@@ -94,6 +94,83 @@ export function detectPrHoldReason(
   return null;
 }
 
+const SHA = "(?<![0-9a-z])[0-9a-f]{7,40}(?![0-9a-z])";
+const MARKS = "[\\s:*(]*";
+/** Right after a SHA: the sentence denies or withdraws the verdict instead of giving it. */
+const DENIED = "[\\s*)]*(?:(?:은|는|이|가)?\\s*(?:아님|아닙니다|아니)|(?:은|는|을|를)?\\s*(?:철회|해제|취소)(?:합니다|함|됨|했습니다|됐습니다))";
+const REJECTED_SHA_PATTERNS: readonly RegExp[] = [
+  new RegExp(`(?<!\\b(?:not|never)\\s+)\\breject(?:ed)?\\b${MARKS}(?:(?:head|commit)\\b${MARKS})?(${SHA})(?!${DENIED})`, "gi"),
+  new RegExp(`반려${MARKS}(${SHA})(?!${DENIED})`, "gi"),
+  new RegExp(`(${SHA})[\\s*)]*(?:커밋)?(?:은|는|을|를)?\\s*반려(?!\\s*(?:하지|한\\s*적|된\\s*적))`, "gi"),
+];
+const BARE_VERDICT = /^\s*(?:#{1,6}\s*)?(?:\*\*|__)?(?:REJECT(?:ED)?|반려(?:합니다|함|입니다)?)(?:\*\*|__)?\s*(?:[.:!—–]|-\s|$)/u;
+const CURRENT_COMMIT = "(?:(?:현재|최신|지금|이번|새로\\s*올린)\\s*(?:커밋|head|헤드)|(?:current|latest)\\s+(?:commit|head)\\b)";
+const CURRENT_REJECTED = new RegExp(
+  `${CURRENT_COMMIT}(?:도|은|는|을|를)?\\s*(?:반려(?!\\s*(?:하지|한\\s*적|된\\s*적|사유))|REJECT\\b(?!${DENIED}))|` +
+    `(?<!\\b(?:not|never)\\s+)\\breject(?:ed)?\\s+(?:the\\s+)?${CURRENT_COMMIT}`,
+  "i",
+);
+/** "This commit" in a sentence after a verdict: the commit that the verdict names. */
+const REJECTED_COMMIT = /(?:이|해당|위|그|이전|앞선)\s*커밋|this\s+commit/i;
+const OTHER_COMMIT = /(?:커밋|head|헤드)\s*(?:은|는|을|를|도)/i;
+const MERGE_FORBIDDEN_PATTERNS: readonly RegExp[] = [
+  new RegExp(
+    `(?:(${SHA})[\\s*)]*(?:커밋)?(?:은|는|을|를)?\\s*)?(?:(?:병합|머지)(?:은|는|을|를)?\\s*하지\\s*` +
+      "(?:마세요|마십시오|마시오|마라|말아라|마(?![가-힣])|말아\\s*(?:주세요|주십시오)|말아야\\s*(?:합니다|해요|함))|머지\\s*금지)" +
+      "(?!['’]?\\s*(?:아님|아닙니다|라는|라고|라던|라면|가\\s|는\\s|표시|문구|지시))",
+    "gi",
+  ),
+  new RegExp(`(?:^|[.!?]\\s+)[\\s*_#]*(?:please\\s+)?(?:do not|don['’]t)\\s+merge\\s+(?:this\\s+commit\\b|(?:the\\s+)?${CURRENT_COMMIT}|(?:commit\\s+)?(${SHA}))`, "gim"),
+];
+
+/** Drop what the author only quotes: reply quotes, quoted speech and code. Code that names a commit stays. */
+function withoutQuotations(text: string, namesCommit: (token: string) => boolean): string {
+  const codeNamesCommit = (code: string) => (code.match(new RegExp(SHA, "gi")) ?? []).some(namesCommit);
+  return text
+    .replace(/<!--[\s\S]*?-->/g, " ")
+    .replace(/^[ \t]*(```|~~~)[\s\S]*?(?:^[ \t]*\1.*$|$(?![\s\S]))/gm, " ")
+    .replace(/^[ \t]*>.*$/gm, " ")
+    .replace(/`([^`\n]*)`/g, (_match, code: string) => (codeNamesCommit(code) ? code : " "))
+    .replace(/"[^"\n]*"|“[^”\n]*”|‘[^’\n]*’|「[^」\n]*」|『[^』\n]*』/g, " ");
+}
+
+/** The rejected commit that an order not to merge refers to, or null when the order stands on its own. */
+function commitOfEarlierVerdict(text: string, verdicts: ReadonlyArray<{ sha: string; end: number }>, order: RegExpExecArray): string | null {
+  const verdict = verdicts.filter(({ end }) => end <= order.index).sort((a, b) => b.end - a.end)[0];
+  if (!verdict) return null;
+  const since = text.slice(verdict.end, order.index + order[0].length);
+  const sentence = since.split(/\n|[.!?]\s/).pop() ?? "";
+  if (new RegExp(CURRENT_COMMIT, "i").test(since) || /\bPR/i.test(sentence)) return null;
+  if (REJECTED_COMMIT.test(sentence)) return verdict.sha;
+  return OTHER_COMMIT.test(sentence) || since.includes("\n") ? null : verdict.sha;
+}
+
+/**
+ * A reviewer's rejection of the current head, or a request not to merge it, in the PR body or a comment.
+ * It blocks only the merge: fixing the PR stays allowed, and a verdict that names an earlier commit no longer applies.
+ * Without a commit name the verdict cannot be dated, so it blocks.
+ */
+export function detectHeadRejection(details: Pick<PrMergeReadiness, "body" | "commentsText" | "headRefOid">): string | null {
+  const isHead = (sha: string) => details.headRefOid.toLowerCase().startsWith(sha.toLowerCase());
+  // Seven hex letters can be a word ("defaced"), so a token without digits is a commit only when it is this head.
+  const namesCommit = (token: string) => /\d/.test(token) || isHead(token);
+  for (const [index, raw] of [details.body, ...details.commentsText].entries()) {
+    const text = withoutQuotations(raw, namesCommit);
+    const verdicts = REJECTED_SHA_PATTERNS.flatMap((pattern) => [...text.matchAll(pattern)])
+      .map((match) => ({ sha: String(match[1]), end: match.index + match[0].length }))
+      .filter(({ sha }) => namesCommit(sha));
+    if (verdicts.some(({ sha }) => isHead(sha)) || CURRENT_REJECTED.test(text)) return "blocked_head_rejected";
+    const isComment = index > 0;
+    const bareVerdict = (line: string) => BARE_VERDICT.test(line) && !(line.match(new RegExp(SHA, "gi")) ?? []).some(namesCommit);
+    if (isComment && text.split("\n").some(bareVerdict)) return "blocked_head_rejected";
+    for (const order of MERGE_FORBIDDEN_PATTERNS.flatMap((pattern) => [...text.matchAll(pattern)])) {
+      const named = order[1] && namesCommit(order[1]) ? order[1] : commitOfEarlierVerdict(text, verdicts, order);
+      if (!named || isHead(named)) return "blocked_merge_forbidden";
+    }
+  }
+  return null;
+}
+
 const OWNER_BOUNDARY_RULES: ReadonlyArray<{ category: string; pattern: RegExp }> = [
   { category: "money_tax", pattern: /세금계산서|발행|issuance|bolta|볼타|세무|홈택스|hometax|결제|송금|payment|payout|원장|분개/i },
   { category: "external_send", pattern: /mail\.send|send\s*mail|메일\s*발송|외부\s*발송|graphsendclient|카톡|kakao|\bsms\b|external\s*ai|외부\s*ai/i },
@@ -253,6 +330,39 @@ export function retryableDedupeKey(
   return key;
 }
 
+/** Ends the key of the one review a head gets after its fixer passed it without a new commit. */
+export const AFTER_FIX_REVIEW = ":after-fix";
+
+/** Inspection key for one head and merge state. The scan and the fix handover share it, so neither repeats the other's review. */
+export function prInspectKey(
+  repo: string,
+  pr: { number: number; headRefOid: string },
+  state: { mergeStateStatus?: string; held?: boolean; approved?: boolean },
+): string {
+  return `gh:pr_inspect:${repo}#${pr.number}:${pr.headRefOid.slice(0, 12)}:${(state.mergeStateStatus ?? "unknown").toLowerCase()}${state.held ? "-held" : ""}${state.approved ? ":approved" : ""}`;
+}
+
+export function prRejudgeKey(repo: string, pr: { number: number; headRefOid: string }): string {
+  return `gh:pr_rejudge:${repo}#${pr.number}:${pr.headRefOid.slice(0, 12)}`;
+}
+
+const AFTER_CI_WAIT = ":after-ci";
+
+/**
+ * Key for the next inspection of a head whose last one ended without judging it: one more after a run that only waited
+ * for CI, and one per release after a run that ended under a hold. Call it only for a PR that was read and is not held.
+ */
+function reopenUnjudged(store: AutoloopStore, inspectKey: string, now: number, cooldownMs: number): string {
+  let key = inspectKey;
+  for (let round = 1; ; round++) {
+    const last = store.findByDedupeKey(retryableDedupeKey(store, key, now, cooldownMs));
+    const result = last?.state === "completed" ? (last.resultSummary ?? "") : "";
+    if (result.includes("Auto-merge held (pending_checks:") && !key.endsWith(AFTER_CI_WAIT)) key = `${key}${AFTER_CI_WAIT}`;
+    else if (result.includes("Auto-merge held (blocked_")) key = `${inspectKey}:after-hold${round}`;
+    else return key;
+  }
+}
+
 /** Marks a blocked item that may run again once its hold is gone. Owner decisions, closed issues and merged PRs do not get it. */
 export const HELD_PREFIX = "Held until released: ";
 
@@ -394,7 +504,7 @@ export function evaluatePrAutoMergeEligibility(
     return reject("head_sha_mismatch");
   }
 
-  const holdReason = detectPrHoldReason(details);
+  const holdReason = detectPrHoldReason(details) ?? detectHeadRejection(details);
   if (holdReason) return reject(holdReason);
 
   if (details.mergeable !== "MERGEABLE") return reject(`not_mergeable_${details.mergeable.toLowerCase()}`);
@@ -648,7 +758,8 @@ export async function runGitHubScan(
         });
         const evidenceKey = `gh:block_evidence:${repoCfg.repo}#${pr.number}`;
         const previousFingerprint = store.getCursor<{ fingerprint?: string }>(evidenceKey)?.fingerprint ?? null;
-        const rejudgeKey = `gh:pr_rejudge:${repoCfg.repo}#${pr.number}:${pr.headRefOid.slice(0, 12)}`;
+        const rejudgeKey = prRejudgeKey(repoCfg.repo, pr);
+        const inspectActive = store.findActivePrInspect(repoCfg.repo, `pr#${pr.number}`, pr.headRefOid) !== null;
         if (!readinessGap && hasTechnicalBlock) {
           const prevRejudge = store.getCursor<{ done?: boolean; cycle?: number }>(rejudgeKey);
           const cycle = prevRejudge?.done === false ? (prevRejudge.cycle ?? 1) : (prevRejudge?.cycle ?? 0) + 1;
@@ -685,6 +796,8 @@ export async function runGitHubScan(
             continue;
           }
 
+          // Without a checkout this queues an inspection, not a fix.
+          if (!localAvailable && inspectActive) continue;
           const threadSummaries = (readiness?.unresolvedThreads ?? []).slice(0, 8).map((t, idx) => {
             const loc = t.path ? `${t.path}${t.line ? `:${t.line}` : ""}` : "general";
             const last = t.comments[t.comments.length - 1];
@@ -727,7 +840,7 @@ export async function runGitHubScan(
                   : "",
                 ciFailureLogs.length > 0 ? `Failed CI Excerpts:\n${ciFailureLogs.join("\n\n")}` : "",
                 useHideMission
-                  ? "Mode: Run as Hide Mission Conductor (`hide mission create --scope merge`, cross-model review/verify, non-force push when `autoPush=true`)."
+                  ? "Mode: Run as Hide Mission Conductor (`hide mission create --scope pr`, cross-model review/verify, non-force push when `autoPush=true`); only autoloop's gate merges."
                   : "Policy: Work in isolated git worktree, run checks/tests, record verified fix commit or root cause locally without force-pushing; auto-merge runs strictly via the verified orchestrator gate when all checks pass.",
               ]
                 .filter(Boolean)
@@ -758,6 +871,8 @@ export async function runGitHubScan(
           );
           if (res.created) enqueued++;
         } else if (!pr.isDraft && pendingCount === 0) {
+          // Leave the cursors alone: the next scan decides again once the active inspection has finished.
+          if (inspectActive) continue;
           const priorBlockSameHead = Boolean(previousFingerprint?.startsWith(`${pr.headRefOid}|`));
           const rejudge = store.getCursor<{ done?: boolean; cycle?: number; inspectKey?: string }>(rejudgeKey);
           const oneShotRejudge = priorBlockSameHead || Boolean(rejudge);
@@ -765,19 +880,26 @@ export async function runGitHubScan(
             if (previousFingerprint) store.setCursor(evidenceKey, { fingerprint: "", clearedAt: now }, now);
           }
           // An inspect finished under a hold says nothing about the PR once the hold is gone, so it gets its own key.
-          const inspectBase = `gh:pr_inspect:${repoCfg.repo}#${pr.number}:${pr.headRefOid.slice(0, 12)}:${(readiness?.mergeStateStatus ?? "unknown").toLowerCase()}${holdReason ? "-held" : ""}${approvedSuffix}`;
+          const inspectBase = prInspectKey(repoCfg.repo, pr, {
+            mergeStateStatus: readiness?.mergeStateStatus,
+            held: Boolean(holdReason),
+            approved: Boolean(approvedSuffix),
+          });
           const liftCycle = rejudge?.cycle ?? 1;
           const priorInspect = oneShotRejudge ? store.findByDedupeKey(inspectBase) : null;
           const storedKey = rejudge?.inspectKey;
           const storedMatches = typeof storedKey === "string" && (storedKey === inspectBase || storedKey.startsWith(`${inspectBase}:`));
-          const inspectKey = storedMatches
+          const currentKey = storedMatches
             ? storedKey
             : (priorInspect?.state === "completed" ? `${inspectBase}:cycle${liftCycle}` : inspectBase);
+          // The gate also holds a rejected head, so a rejection that still stands is not a release.
+          const released = readiness?.ok === true && !holdReason && !detectHeadRejection(readiness);
+          const inspectKey = released ? reopenUnjudged(store, currentKey, now, retryCooldownMs) : currentKey;
           if (oneShotRejudge) {
             store.setCursor(rejudgeKey, { done: rejudge?.done === true, at: now, cycle: liftCycle, inspectKey }, now);
           }
           const original = store.findByDedupeKey(inspectKey);
-          if (oneShotRejudge && storedMatches && rejudge?.done === true && (!original || original.state !== "failed")) {
+          if (oneShotRejudge && storedKey === inspectKey && rejudge?.done === true && (!original || original.state !== "failed")) {
             continue;
           }
           const dedupeKey = retryableDedupeKey(store, inspectKey, now, retryCooldownMs);

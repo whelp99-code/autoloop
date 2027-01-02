@@ -360,9 +360,12 @@ describe("integration-session owner hold", () => {
       expect(dispatched.dispatched).toBe(1);
       expect(store.getWorkItem(stale.id)?.state).toBe("blocked");
       expect(store.getWorkItem(stale.id)?.resultSummary).toContain("blocked_integration_session_owner");
-      const recheckInspect = store
+      // The scan already queued a read-only inspection of this head, so the recheck adds no second one.
+      const activeInspects = store
         .listWorkItems({ track: "github", limit: 50 })
-        .find((item) => item.kind === "pr_inspect" && String(item.dedupeKey).includes("integration-session"));
+        .filter((item) => item.kind === "pr_inspect" && item.targetRef === "pr#101" && ["queued", "leased", "running"].includes(item.state));
+      expect(activeInspects).toHaveLength(1);
+      const recheckInspect = activeInspects[0];
       expect(recheckInspect?.payload.preferHide).toBe(false);
       expect(store.listAudits({ eventType: "pr.fix_refused", limit: 10 }).some((row) => row.refId === stale.id)).toBe(true);
 
